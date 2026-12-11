@@ -48,7 +48,7 @@ Value points at a BlobAssetReference of BnMeshGraphBlob.
 | CellsX | Polygon count along X. |
 | CellsY | Polygon count along Y. |
 | CellSize | World-space edge length of one square polygon. |
-| Origin | Lower-left corner of the grid on the XY navigation plane. |
+| Origin | Grid corner in graph space; maps to world XZ (Origin.x → world x, Origin.y → world z). |
 
 Polygon ids are row-major: id = y * CellsX + x. A 4 x 4 grid with
 CellSize 1 at Origin (0, 0) covers (0, 0) to (4, 4) and has 16 polygons.
@@ -59,24 +59,26 @@ singleton exists.
 
 ## 3. Spawn an agent
 
-1. In the same SubScene, create a GameObject named Agent at (0.5, 0.5, 0).
+1. In the same SubScene, create a GameObject named Agent at (0.5, 0, 0.5).
 2. Add the BnAgentAuthoring component.
-3. Set MaxSpeed to 5, Radius to 0.5 and StartActive to true.
+3. Set MaxSpeed to 5, Radius to 0.5, Acceleration to 20, RotationSpeed to 10 and
+   StartActive to true — or leave the defaults, which match these values.
 
 The baker creates the dominant agent archetype in one step:
 
 | Component | Purpose |
 | --- | --- |
-| BnAgentSteering | Position, velocity, desired velocity, speed, radius and path progress. |
-| BnAgentPath | Path slot state and the waypoint count. |
-| BnPathWaypoint | The agent's path buffer: one element per polygon in the corridor, so n polygons give n waypoints. |
+| LocalTransform | World position; the integration target. The graph uses its x and z. |
+| BnAgentSettings | Shared profile: MaxSpeed, Acceleration, RotationSpeed and Radius. |
+| BnAgentSteering | Velocity, desired velocity and path progress. |
+| BnAgentPath | Path slot state: arena start index, waypoint count and status. |
 | BnAgentPathRequest | The pending search request slot. |
-| BnAgentSteeringActive | Enableable toggle for the steering chain. |
+| BnAgentSteeringActive | Enableable toggle for the avoidance and integration jobs. |
 | BnAgentPathRequestPending | Enableable toggle that arms a search request. |
 
-The baker sets Start and Target to the spawn position and leaves the request
-toggle disabled. The agent stays still until you write a target and enable the
-request, as shown in step 5.
+The baker seeds the request with Target at the spawn position and StartPoly and
+TargetPoly left at -1, and leaves the request toggle disabled. The agent stays
+still until you write a target and enable the request, as shown in step 5.
 
 ## 4. Add the systems to the world
 
@@ -85,18 +87,19 @@ register:
 
 | System | Group | Job |
 | --- | --- | --- |
+| BnPathStorageSystem | SimulationSystemGroup | Ping-pong waypoint arena (no per-frame job). |
 | BnPathfindingSystem | SimulationSystemGroup | BnPathfindJob |
-| BnSteeringSystem | SimulationSystemGroup | BnFunnelJob, BnSteeringStateJob, KinematicBypassJob, IntegrateJob |
+| BnSteeringSystem | SimulationSystemGroup | BnFunnelJob, BnSteeringStateJob, BnClearSpatialHashJob, BnBuildSpatialHashJob, BnAvoidanceSteeringJob, IntegrateJob |
 
-BnSteeringSystem declares [UpdateAfter(typeof(BnPathfindingSystem))] and
-[UpdateBefore(typeof(EndSimulationEntityCommandBufferSystem))], so it consumes
-the corridors the pathfinding job produced and its deferred toggles are
-recorded before the barrier runs. BnPathfindingSystem declares only
-[UpdateInGroup(typeof(SimulationSystemGroup))]; its command buffer playback is
-ordered by AddJobHandleForProducer, which makes the barrier wait for the
-pathfind job instead of by an UpdateBefore attribute. Either way the toggles
+BnPathStorageSystem runs before BnPathfindingSystem, which runs before
+BnSteeringSystem, so the steering pass consumes the corridors the pathfinding
+job produced this frame; BnPathfindingSystem creates BnPathStorageSystem on
+demand if it is missing. BnSteeringSystem declares
+[UpdateBefore(typeof(EndSimulationEntityCommandBufferSystem))], so its deferred
+toggles are recorded before the barrier runs, and the pathfinding system orders
+its command buffer playback with AddJobHandleForProducer. Either way the toggles
 play back once per frame at end of simulation. If you build a custom World,
-create both systems inside its SimulationSystemGroup; do not call OnUpdate
+create all three systems inside its SimulationSystemGroup; do not call OnUpdate
 manually and do not complete their job handles from gameplay code.
 
 ## 5. Request the first path
@@ -106,6 +109,8 @@ target into every baked agent request, and arms the request toggle through the
 end-of-frame command buffer.
 
 ```csharp
+using BurstNav.Core;
+using BurstNav.Systems;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -147,7 +152,7 @@ namespace BurstNav.Guide
                     continue;
                 }
 
-                request.Target = new float3(3.5f, 3.5f, 0f);
+                request.Target = new float3(3.5f, 0f, 3.5f);
                 request.TargetPoly = -1;
                 request.Status = BnPathStatus.Pending;
                 request.RequestId++;
@@ -168,7 +173,7 @@ agent.
 Use a request payload that matches the baked agent:
 
 - Start stays at the spawn position for the first request.
-- Target is in world space on the XY plane; Z is height.
+- Target is in world space; the pathfinder uses its x and z (graph space is the world XZ plane), so y is height.
 - TargetPoly = -1 asks the pathfinder to snap the target to the nearest polygon.
 
 ## 6. Verify the first moving agent
@@ -179,14 +184,14 @@ Enter Play mode and inspect the Agent entity in the Entities Hierarchy.
 | --- | --- |
 | 0 | BnAgentPathRequestPending turns on at the end of the frame. |
 | 1 | BnAgentPath.Status becomes Ready and WaypointCount is greater than zero. |
-| 2 and later | BnAgentSteering.Position moves toward (3.5, 3.5, 0). WaypointIndex and PathProgress grow. |
+| 2 and later | LocalTransform.Position moves toward (3.5, 0, 3.5). WaypointIndex and PathProgress grow. |
 | Arrival | BnAgentSteering.Flags contains Arrived and DesiredVelocity returns to zero. |
 
 If the agent does not move, check these points in order:
 
 1. The world has exactly one BnBlobMeshGraph with a created blob.
-2. The agent carries all six components from the baker and its request toggle is
-   enabled.
+2. The agent carries the full component set from the baker and its request toggle
+   is enabled.
 3. The graph is not empty, a route exists, and the search stays within
    MaxIterations. Both StartPoly and TargetPoly are snapped to the nearest
    polygon when the id is out of range, so an off-graph start behaves exactly

@@ -50,58 +50,64 @@ namespace BurstNav.Guide
 }
 ```
 
-BnPathfindingSystem owns one scratchpad sized to the graph's polygon count. It
+BnPathfindingSystem owns a `BnPathScratchpadPool` sized to the graph's polygon
+count with one scratchpad per worker thread (`JobsUtility.ThreadIndexCount`). It
 reallocates only when a bound graph is larger than the current capacity, then
 releases the old arrays with `Dispose(JobHandle)` on the in-flight search handle
-instead of completing it on the main thread. Do not resize or dispose that
-scratchpad from gameplay code.
+instead of completing it on the main thread. Do not resize or dispose the pool
+from gameplay code.
 
-The scratchpad keeps eight arrays indexed by polygon id. Budget roughly
-29 bytes per polygon plus 12 bytes for the spare heap and visit-stamp slots,
-allocated once per graph size, not once per frame.
+Each scratchpad keeps arrays indexed by polygon id — scores, came-from links, a
+binary heap, a closed set, a visit stamp, the raw path and a smoothed `float2`
+corner buffer — so a pool of N threads costs O(N × polygon count). Everything is
+allocated once per graph size, not once per frame. Smoothed waypoints are then
+copied out of the scratchpad into the shared `BnPathStorageSystem` arena.
 
 ## Speed and arrival
 
-Velocity comes from BnAgentSteering on the agent entity. The two fields you tune
-are baked by BnAgentAuthoring:
+The tunable profile lives on `BnAgentSettings`, a shared component baked by
+`BnAgentAuthoring`. Agents that share the same settings share one archetype
+chunk, so keep the set of distinct profiles small:
 
 | Field | Effect |
 | --- | --- |
 | MaxSpeed | Upper bound of DesiredVelocity and Velocity in world units per second. |
-| Radius | Agent radius; also the effective arrival tolerance with the funnel. |
+| Acceleration | Max speed change per second while smoothing toward the target. |
+| RotationSpeed | Max turn rate in radians per second toward the target direction. |
+| Radius | Agent radius; also the separation range and the arrival tolerance. |
 
 The funnel computes desired speed as Min(MaxSpeed, distance / deltaTime), so an
 agent cannot overshoot the waypoint at the end of a frame. The arrival test uses
 max(Radius, BnFunnel.DefaultArrivalRadius): a larger Radius stops the agent
 further from the target, a Radius below 0.05 still stops at 0.05.
 
-There is no acceleration or deceleration model in the kinematic bypass. Velocity
-changes from zero to MaxSpeed in one frame. To make motion feel smoother, lower
-MaxSpeed, or replace the steering system with your own chain that limits
-acceleration before integration.
+`BnAvoidanceSteeringJob` smooths velocity toward the funnel's DesiredVelocity:
+it rotates the current direction toward the target at up to RotationSpeed radians
+per second and changes speed by up to Acceleration units per second, then clamps
+to MaxSpeed. High Acceleration and RotationSpeed approach instant-velocity
+motion; low values give heavier, more damped motion.
 
-To change the profile after baking, write the component once during setup:
+To change the profile after baking, swap the shared component once during setup:
 
 ```csharp
 using Unity.Entities;
+using BurstNav.Core;
 
 namespace BurstNav.Guide
 {
     public static class BnAgentProfile
     {
-        public static void Apply(EntityManager entityManager, Entity agent, float maxSpeed, float radius)
+        public static void Apply(EntityManager entityManager, Entity agent, BnAgentSettings settings)
         {
-            var steering = entityManager.GetComponentData<BnAgentSteering>(agent);
-            steering.MaxSpeed = maxSpeed;
-            steering.Radius = radius;
-            entityManager.SetComponentData(agent, steering);
+            entityManager.SetSharedComponentData(agent, settings);
         }
     }
 }
 ```
 
 Call Apply outside the frame loop. The hot path never reads or writes components
-one entity at a time: the steering jobs access chunk arrays.
+one entity at a time: the steering jobs access chunk arrays and the shared
+settings handle.
 
 Path progress is read-only for tuning. BnAgentSteering.PathProgress and
 PathLength give you a 0..1 completion ratio through
@@ -112,9 +118,10 @@ from gameplay: the funnel owns them.
 ## Burst and Jobs
 
 BurstNav ships Burst-compiled jobs: BnPathfindJob, BnFunnelJob,
-BnSteeringStateJob, KinematicBypassJob and IntegrateJob. The systems schedule
-them and chain JobHandle values through SystemBase.Dependency. No Free system
-calls Complete in Update or FixedUpdate, and no Free job allocates.
+BnSteeringStateJob, BnClearSpatialHashJob, BnBuildSpatialHashJob,
+BnAvoidanceSteeringJob and IntegrateJob. The systems schedule them and chain
+JobHandle values through SystemBase.Dependency. No Free system calls Complete in
+Update or FixedUpdate, and no Free job allocates.
 
 Recommended editor settings while developing:
 
@@ -134,10 +141,12 @@ Runtime rules that keep the pipeline valid:
   splits chunks and costs the chunk iteration path.
 - Keep one BnBlobMeshGraph singleton per world.
 
-The pathfinding job schedules single-threaded because every agent shares one A*
-scratchpad. The steering jobs schedule in parallel because each agent owns its
-own state and buffer. Neither choice changes your code: both are internal to the
-systems.
+The pathfinding job schedules in parallel: `BnPathfindJob` is an `IJobChunk` run
+with `ScheduleParallel`, and each worker thread draws its own scratchpad from
+`BnPathScratchpadPool.GetThreadScratchpad(ThreadIndex)` via `[NativeSetThreadIndex]`,
+so no two threads share search state. The steering jobs also schedule in
+parallel because each agent owns its state and the spatial hash is rebuilt once
+per frame. Neither choice changes your code: both are internal to the systems.
 
 ## System order
 
@@ -146,7 +155,7 @@ systems.
 | InitializationSystemGroup | Your BnTuningSystem | One-shot field assignment. |
 | SimulationSystemGroup | Your request system, ordered before BnPathfindingSystem | Write target and arm the request. |
 | SimulationSystemGroup | BnPathfindingSystem | Flat A* and corridor write. |
-| SimulationSystemGroup | BnSteeringSystem | Funnel, bypass and integration. |
+| SimulationSystemGroup | BnSteeringSystem | Funnel, spatial-hash separation, smooth steering and integration. |
 | EndSimulationEntityCommandBufferSystem | Command playback | Enable or disable request and steering toggles. |
 
 Keep gameplay systems that edit requests or agent profiles before

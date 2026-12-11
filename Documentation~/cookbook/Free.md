@@ -1,11 +1,11 @@
 # Free Cookbook
 
-These recipes use only the Free API: a flat navigation graph, flat A* and the
-kinematic funnel. Every sample schedules jobs through systems and keeps native
-containers alive until their owner disposes them. Start with
-[getting-started.md](../getting-started.md) if you have not baked a graph
-yet, and read [concepts.md](../concepts.md) for the data flow behind the
-recipes.
+These recipes use only the Free API: a flat navigation graph, a parallel flat
+A*, funnel steering and spatial-hash separation. Every sample schedules jobs
+through systems and keeps native containers alive until their owner disposes
+them. Start with [getting-started.md](../getting-started.md) if you have not
+baked a graph yet, and read [concepts.md](../concepts.md) for the data flow
+behind the recipes.
 
 ## Bake a static navigation graph
 
@@ -72,14 +72,15 @@ job still reads it.
 - `Describe(...).Created` is true for exactly one `BnBlobMeshGraph` entity.
 - `Polygons` matches `cells.x * cells.y`.
 - `Links` is greater than zero for a grid with at least two polygons.
-- The graph lies on the XY plane; Z is height and is not searched.
+- The graph lies on the world XZ plane; Z is height and is not searched.
 
 ## Spawn agents and follow a path
 
 A cookbook agent needs the dominant BurstNav archetype plus a gameplay goal and
 a re-path trigger. Keep every component in one archetype so all agents share
 chunks; adding a component after spawn would move that agent to a second
-archetype and split the steering chunks.
+archetype and split the steering chunks. The archetype below mirrors
+`BnAgentComponents.CreateAgentArchetype` and adds the two gameplay components.
 
 ### Spawn one dominant archetype
 
@@ -101,12 +102,13 @@ namespace BurstNav.Cookbook
     public static class BnAgentSpawn
     {
         public static EntityArchetype CreateArchetype(EntityManager entityManager) => entityManager.CreateArchetype(
+            ComponentType.ReadWrite<LocalTransform>(),
             ComponentType.ReadWrite<BnAgentSteering>(),
             ComponentType.ReadWrite<BnAgentPath>(),
-            ComponentType.ReadWrite<BnPathWaypoint>(),
             ComponentType.ReadWrite<BnAgentPathRequest>(),
             ComponentType.ReadWrite<BnAgentSteeringActive>(),
             ComponentType.ReadWrite<BnAgentPathRequestPending>(),
+            ComponentType.ReadWrite<BnAgentSettings>(),
             ComponentType.ReadWrite<BnAgentGoal>(),
             ComponentType.ReadWrite<BnRepathRequested>());
 
@@ -118,21 +120,25 @@ namespace BurstNav.Cookbook
             float3 target,
             float spacing)
         {
+            var settings = BnAgentSettings.Create(5f, 0.5f);
+
             for (var index = 0; index < count; index++)
             {
-                var position = origin + new float3((index % 16) * spacing, (index / 16) * spacing, 0f);
+                var position = origin + new float3((index % 16) * spacing, 0f, (index / 16) * spacing);
                 var agent = entityManager.CreateEntity(archetype);
 
-                entityManager.SetComponentData(agent, BnAgentSteering.Idle(position, 5f, 0.5f));
+                entityManager.SetSharedComponentData(agent, settings);
+                entityManager.SetComponentData(agent, LocalTransform.FromPosition(position));
+                entityManager.SetComponentData(agent, BnAgentSteering.Idle());
                 entityManager.SetComponentData(agent, new BnAgentPath
                 {
+                    PathStartIndex = -1,
                     PathIndex = index,
                     WaypointCount = 0,
                     Status = BnPathStatus.None,
                 });
                 entityManager.SetComponentData(agent, new BnAgentPathRequest
                 {
-                    Start = position,
                     Target = target,
                     RequestId = 0,
                     StartPoly = -1,
@@ -150,35 +156,39 @@ namespace BurstNav.Cookbook
 }
 ```
 
-The first request is armed by the enabled `BnRepathRequested` toggle. On the
-following frames the funnel writes `DesiredVelocity`, the Free velocity stage
-copies it, and `IntegrateJob` advances `Position`. Do not write
-`BnAgentSteering.Position` from gameplay; the steering chain owns it.
+`BnAgentSettings` is a shared component, so every agent with the same movement
+profile lands in the same chunk bucket. `BnAgentSteering.Idle()` takes no
+arguments: the position lives in `LocalTransform`, and the speed and radius live
+in the shared `BnAgentSettings`. The first request is armed by the enabled
+`BnRepathRequested` toggle. On the following frames the funnel writes
+`DesiredVelocity`, the avoidance job resolves `Velocity` with separation and
+smoothing, and `IntegrateJob` advances `LocalTransform.Position`. Do not write
+`LocalTransform.Position` from gameplay; the steering chain owns it.
 
 ## Issue a path request
 
 A request is a `BnAgentPathRequest` plus the enabled
 `BnAgentPathRequestPending` toggle. The pathfinding system only visits agents
 whose request toggle is enabled, so writing the component alone does not start a
-search.
+search. The start is not part of the request: `BnPathfindJob` resolves the start
+polygon from the agent's `LocalTransform` at request time.
 
 ### Request payload
 
 | Field | Set it to | Why |
 | --- | --- | --- |
-| `Start` | `BnAgentSteering.Position` at request time | `WritePath` places waypoint 0 at `Start`, so a stale spawn point breaks every re-path |
-| `Target` | World-space target on the XY plane | Z is preserved as height |
-| `StartPoly` | `-1` | `ResolvePolygons` reuses a valid id, so reset it to force a fresh snap |
-| `TargetPoly` | `-1` | Same reuse rule as `StartPoly` |
+| `Target` | World-space target on the XZ plane | Z is preserved as height |
+| `StartPoly` | `-1` | `BnPathfindJob` re-resolves it from the transform, so reset it to force a fresh snap |
+| `TargetPoly` | `-1` | Same re-resolution rule as `StartPoly` |
 | `Status` | `BnPathStatus.Pending` | `BnPathfindJob` overwrites it; the enabled toggle is what gates the visit |
 | `RequestId` | Previous value plus one | Caller-owned counter; the Free pipeline copies it but never compares it |
 
 ### Arm the first request and every re-path
 
 This job runs only for agents whose `BnRepathRequested` toggle is enabled. It
-copies the live steering position, so the first request and an on-demand re-path
-take the same path. The command buffer disables the trigger and enables the
-pathfinding toggle; the barrier plays both back once at frame end.
+copies the goal into the request and arms the pathfinding toggle; the command
+buffer disables the trigger and enables the pathfinding toggle, and the barrier
+plays both back once at frame end.
 
 ```csharp
 using Unity.Burst;
@@ -193,7 +203,6 @@ namespace BurstNav.Cookbook
     [BurstCompile]
     public struct BnAgentRequestJob : IJobChunk
     {
-        [ReadOnly] public ComponentTypeHandle<BnAgentSteering> SteeringHandle;
         [ReadOnly] public ComponentTypeHandle<BnAgentGoal> GoalHandle;
         public ComponentTypeHandle<BnAgentPathRequest> RequestHandle;
         public EntityTypeHandle EntityHandle;
@@ -202,7 +211,6 @@ namespace BurstNav.Cookbook
         [BurstCompile]
         public void Execute(in ArchetypeChunk chunk, int unfilteredChunkIndex, bool useEnabledMask, in v128 chunkEnabledMask)
         {
-            var steering = chunk.GetNativeArray(ref SteeringHandle);
             var goals = chunk.GetNativeArray(ref GoalHandle);
             var requests = chunk.GetNativeArray(ref RequestHandle);
             var entities = chunk.GetNativeArray(EntityHandle);
@@ -210,10 +218,8 @@ namespace BurstNav.Cookbook
 
             while (enumerator.NextEntityIndex(out var index))
             {
-                var state = steering[index];
                 var request = requests[index];
 
-                request.Start = state.Position;
                 request.Target = goals[index].Target;
                 request.StartPoly = -1;
                 request.TargetPoly = -1;
@@ -240,7 +246,6 @@ namespace BurstNav.Cookbook
             _query = GetEntityQuery(
                 ComponentType.ReadWrite<BnAgentPathRequest>(),
                 ComponentType.ReadWrite<BnRepathRequested>(),
-                ComponentType.ReadOnly<BnAgentSteering>(),
                 ComponentType.ReadOnly<BnAgentGoal>());
         }
 
@@ -253,7 +258,6 @@ namespace BurstNav.Cookbook
 
             var handle = new BnAgentRequestJob
             {
-                SteeringHandle = GetComponentTypeHandle<BnAgentSteering>(true),
                 GoalHandle = GetComponentTypeHandle<BnAgentGoal>(true),
                 RequestHandle = GetComponentTypeHandle<BnAgentPathRequest>(false),
                 EntityHandle = GetEntityTypeHandle(),
@@ -268,9 +272,10 @@ namespace BurstNav.Cookbook
 ```
 
 The command buffer plays back once at the end of the frame. On the next update,
-`BnPathfindingSystem` searches toward the polygon closest to the target, writes
-the corridor, and clears the request toggle. The steering system then re-enables
-`BnAgentSteeringActive` when the path becomes followable.
+`BnPathfindingSystem` resolves the start and target polygons from the agent's
+transform, searches, string-pulls the corridor into the path arena and clears the
+request toggle. The steering state job then enables `BnAgentSteeringActive` when
+the path becomes followable.
 
 ### Re-path from gameplay
 
@@ -299,17 +304,17 @@ namespace BurstNav.Cookbook
 a job, write through an `EntityCommandBuffer.ParallelWriter` registered with the
 same barrier instead.
 
-The request system resets `StartPoly`, `TargetPoly` and `Status` and overwrites
-`Start` on every pass. Never write only `Target` and `RequestId`: `StartPoly`
-stays valid and `Start` keeps the old position, so the corridor would begin at
-the old point. Do not clear `BnPathWaypoint` yourself either; the pathfinding
-system owns the buffer write.
+The request system resets `StartPoly`, `TargetPoly` and `Status` on every pass.
+Never write only `Target` and `RequestId`: `StartPoly` stays valid, so the
+corridor would begin at the old polygon. Do not clear the path slot yourself
+either; the pathfinding system owns the arena write.
 
 ## Consume the path
 
-Read the result through chunk arrays. The path slot carries the lifecycle state,
-the steering value carries progress and arrival flags, and the waypoint buffer
-carries the corridor.
+Read the result through chunk arrays. The path slot carries the lifecycle state
+and the arena slice, and the steering value carries progress and arrival flags.
+The waypoint positions live in the `BnPathStorageSystem` arena, not in a
+per-entity buffer.
 
 ### Read path state in a job
 
@@ -339,7 +344,6 @@ namespace BurstNav.Cookbook
     {
         [ReadOnly] public ComponentTypeHandle<BnAgentPath> PathHandle;
         [ReadOnly] public ComponentTypeHandle<BnAgentSteering> SteeringHandle;
-        [ReadOnly] public BufferTypeHandle<BnPathWaypoint> WaypointHandle;
         public ComponentTypeHandle<BnPathReadout> ReadoutHandle;
 
         [BurstCompile]
@@ -347,7 +351,6 @@ namespace BurstNav.Cookbook
         {
             var paths = chunk.GetNativeArray(ref PathHandle);
             var steering = chunk.GetNativeArray(ref SteeringHandle);
-            var waypoints = chunk.GetBufferAccessor(ref WaypointHandle);
             var readouts = chunk.GetNativeArray(ref ReadoutHandle);
             var enumerator = new ChunkEntityEnumerator(useEnabledMask, chunkEnabledMask, chunk.Count);
 
@@ -355,12 +358,11 @@ namespace BurstNav.Cookbook
             {
                 var path = paths[index];
                 var state = steering[index];
-                var count = math.min(path.WaypointCount, waypoints[index].Length);
 
                 readouts[index] = new BnPathReadout
                 {
                     Progress = state.NormalizedProgress,
-                    WaypointCount = count,
+                    WaypointCount = path.WaypointCount,
                     Status = path.Status,
                     Flags = state.Flags,
                 };
@@ -379,7 +381,6 @@ namespace BurstNav.Cookbook
             _query = GetEntityQuery(
                 ComponentType.ReadOnly<BnAgentPath>(),
                 ComponentType.ReadOnly<BnAgentSteering>(),
-                ComponentType.ReadOnly<BnPathWaypoint>(),
                 ComponentType.ReadWrite<BnPathReadout>());
         }
 
@@ -394,7 +395,6 @@ namespace BurstNav.Cookbook
             {
                 PathHandle = GetComponentTypeHandle<BnAgentPath>(true),
                 SteeringHandle = GetComponentTypeHandle<BnAgentSteering>(true),
-                WaypointHandle = GetBufferTypeHandle<BnPathWaypoint>(true),
                 ReadoutHandle = GetComponentTypeHandle<BnPathReadout>(false),
             }.ScheduleParallel(_query, Dependency);
         }
@@ -405,13 +405,28 @@ namespace BurstNav.Cookbook
 `BnPathReadout` is gameplay state, not part of the BurstNav agent archetype. Add
 it once when you spawn or author the agent; do not add or remove it per frame.
 
+### Read the waypoint positions
+
+To read the corridor geometry, query the storage system for the read-only arena
+and slice it with the agent's `PathStartIndex` and `WaypointCount`:
+
+```csharp
+var storageSystem = World.GetOrCreateSystemManaged<BnPathStorageSystem>();
+storageSystem.GetReadStorage(out var storage, out var dependency);
+var corridor = storage.GetSlice(path.PathStartIndex, path.WaypointCount);
+```
+
+`corridor` is a `NativeArray<float2>` of smoothed corners: the first element is
+the start point and the last is the target. Treat it as read-only gameplay data
+and schedule your read after the storage dependency.
+
 ### Interpret the result
 
 | State | Meaning | Action |
 | --- | --- | --- |
 | `BnPathStatus.None` | No request has completed | Wait |
 | `BnPathStatus.Pending` | A request is armed or in flight | Wait for a later frame |
-| `BnPathStatus.Ready` | A corridor is available | Follow it or read the waypoint buffer |
+| `BnPathStatus.Ready` | A corridor is available | Follow it or read the arena slice |
 | `BnPathStatus.Failed` | No corridor was written | Check the graph, endpoints and budget |
 | `BnAgentFlags.Arrived` | The funnel reached the final waypoint | Stop or issue the next goal |
 | `BnAgentFlags.Blocked` | Reserved for gameplay; Free never sets or reads it | Use it as your own flag if a custom system needs it |
@@ -420,30 +435,35 @@ it once when you spawn or author the agent; do not add or remove it per frame.
 search that runs out of budget reports `Failed` with an empty corridor. Do not
 wait for `Partial`; use the budget diagnostics below.
 
-The buffer holds one waypoint per corridor polygon, starting at the request
-origin and ending at the exact target. Read `Position`, `ExitPoint`, `PolyIndex`
-and `LinkIndex` from `BnPathWaypoint`; treat the buffer as read-only gameplay
-data.
+The arena holds one `float2` corner per smoothed corridor vertex, starting at the
+request origin and ending at the exact target. Slice it with
+`GetSlice(path.PathStartIndex, path.WaypointCount)`; treat the slice as
+read-only.
 
 ## Tune funnel following
 
 Work through these steps in order. Each one removes a class of complaint before
 you consider a code change.
 
-1. Settle speed and clearance at spawn. Write `MaxSpeed` and `Radius` once, when
-   the agent entity is created or loaded. The authoritative description of both
-   fields, including the arrival tolerance, is in
+1. Settle the movement profile at spawn. `MaxSpeed`, `Acceleration`,
+   `RotationSpeed` and `Radius` live on the shared `BnAgentSettings`; write them
+   once, when the agent entity is created or loaded, via
+   `BnAgentSettings.Create`. The authoritative description of each field,
+   including the arrival tolerance, is in
    [Free configuration](../configuration.md#speed-and-arrival).
 2. Confirm the agent stops where you expect. Mirror `BnAgentSteering.Flags` into
    a readout and test `BnAgentFlags.Arrived`; if the stop point is too far away,
    reduce `Radius` down to the funnel floor instead of comparing positions.
-3. Remove jerky starts without touching the steering loop. Speed caps and goal
-   spacing are the cheap levers; a replacement acceleration stage has to sit
-   between your velocity decision and `IntegrateJob`. Never add a per-frame
-   `SetComponentData` call to the existing steering system.
+3. Smooth starts and turns without touching the steering loop. Free already
+   rotates toward the target at `RotationSpeed` radians per second and changes
+   speed by up to `Acceleration` units per second inside `BnAvoidanceSteeringJob`;
+   raise `Acceleration` for punchier starts and lower `RotationSpeed` for softer
+   turns. Never add a per-frame `SetComponentData` call to the existing steering
+   system.
 4. Keep gameplay reads out of the hot path. `WaypointIndex`, `PathProgress`,
-   `PathLength`, `Velocity` and `Flags` are funnel-owned outputs; read them from
-   `BnPathReadout` rather than from the steering value in a per-frame loop.
+   `PathLength`, `Velocity` and `Flags` are funnel- and avoidance-owned outputs;
+   read them from `BnPathReadout` rather than from the steering value in a
+   per-frame loop.
 
 Use the tuning checklist in
 [configuration.md](../configuration.md#speed-and-arrival) to confirm a
@@ -454,7 +474,7 @@ smoothness change actually helped before you keep it.
 A failed search reaches gameplay as `BnPathStatus.Failed`, with no corridor and
 no reason attached. Work from the observable state inward.
 
-1. Read the path slot. A failed path leaves the waypoint buffer empty, so
+1. Read the path slot. A failed path leaves the corridor empty, so
    `BnPathReadout.Status` and `WaypointCount` separate "no corridor" from
    "corridor still in flight".
 2. Check the request before the budget. A start or target outside the graph, or
@@ -515,15 +535,14 @@ namespace BurstNav.Cookbook
 ### Change the budget only after the probe
 
 Set `BnPathfindingSystem.MaxIterations` once at startup, as shown in
-[Free configuration](../configuration.md#search-budget). A per-frame
-assignment buys nothing because the system reads the value when it builds the
-job.
+[Free configuration](../configuration.md#search-budget). A per-frame assignment
+buys nothing because the system reads the value when it builds the job.
 
 Measure the result: a larger budget bounds a bad request less tightly, so a
 misconfigured graph gets more expensive rather than correct. If long routes
-still exhaust the budget on a large graph, the package boundary is the problem, not
-the value. See [limitations.md](../limitations.md) for the flat-search scaling
-limits.
+still exhaust the budget on a large graph, the package boundary is the problem,
+not the value. See [limitations.md](../limitations.md) for the flat-search
+scaling limits.
 
 ## See also
 

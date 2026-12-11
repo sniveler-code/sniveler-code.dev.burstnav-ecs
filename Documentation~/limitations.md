@@ -1,55 +1,71 @@
 # BurstNav Free limitations
 
-Free is built for small static levels with a modest number of agents. The
-limits below follow directly from the architecture, so plan around them rather
-than trying to tune them away.
+Free is built for static levels with a modest number of agents. The limits below
+follow directly from the architecture, so plan around them rather than trying to
+tune them away.
 
 ## Flat search scaling
 
-Every request runs one flat A* over the whole polygon graph. Cost grows with the
-number of expanded polygons, and every agent searches the same graph from
-scratch. There is no cluster decomposition, no abstract graph and no precomputed
-long-distance route table.
+Every request runs one flat A* over the whole polygon graph. Searches are
+scheduled in parallel and each worker thread gets its own scratchpad from
+`BnPathScratchpadPool`, so many agents can path in the same frame — but every
+agent still searches the same graph from scratch. There is no cluster
+decomposition, no abstract graph and no precomputed long-distance route table.
 
 The practical consequences are:
 
 | Graph size | Behaviour |
 | --- | --- |
 | Tens to a few thousand polygons | The default 4096-expansion budget covers typical paths. |
-| Several thousand polygons | Raise MaxIterations or paths may fail on long routes. |
-| Tens of thousands of polygons | Each request becomes expensive and the scratchpad grows with the graph. |
+| Several thousand polygons | Raise `MaxIterations` or paths may fail on long routes. |
+| Tens of thousands of polygons | Each request becomes expensive and the per-thread scratchpad grows with the graph. |
 
-The scratchpad is O(polygon count) in memory (roughly 29 bytes per polygon plus
-12 bytes of spare heap and visit-stamp slots). It is reused, so it does not
-allocate per frame, but it must be large enough for the whole graph. A large
-graph therefore has a fixed memory floor even when agents only travel short
-distances.
+Each scratchpad is O(polygon count) in memory and is reused across frames and
+requests, so it does not allocate per frame — but a pool of `threadCount`
+scratchpads each costs O(polygon count), and a large graph therefore has a fixed
+memory floor even when agents only travel short distances. Waypoint storage is
+separate: `BnPathStorageSystem` keeps one ping-pong arena of `float2` waypoints
+with an initial capacity of 65536 that compacts when more than 75% is used.
 
-Pathfinding is also all-or-nothing in the systems: when the budget runs out, the
-request becomes BnPathStatus.Failed and the corridor is cleared. Free does not
-emit a partial path for the agent to follow toward the target.
+Pathfinding is all-or-nothing in the bundled system: when the budget runs out,
+the request becomes `BnPathStatus.Failed` and the corridor is cleared. The
+`BnPathStatus.Partial` enum value exists for custom jobs, but
+`BnPathfindingSystem` only ever emits `Ready` or `Failed`.
 
-## No crowd avoidance
+## Separation, not full avoidance
 
-Free has no neighbour query and no local avoidance solve. KinematicBypassJob
-copies DesiredVelocity into Velocity unchanged, so every agent follows its
-funnel as if no other agent existed.
+Free does have a neighbour stage, but it is lightweight separation, not a local
+avoidance solver. `BnBuildSpatialHashJob` buckets active agents into a spatial
+hash (cell size `AvoidanceCellSize`, default 2), and
+`BnAvoidanceSteeringJob.ComputeRepulsion` adds a Boids-style repulsion force from
+every neighbour within `Radius * 2` to the funnel's desired velocity, scaled by
+`SeparationWeight` (default 4). The result is then smoothed by acceleration and
+turn-rate limits before integration.
 
-Observable effects:
+What this gives you, and what it does not:
 
-- Agents on crossing paths can overlap.
-- A stopped agent does not block or deflect a moving agent.
-- Dense groups do not separate, queue or spread out around corners.
-- Throughput through a narrow portal is not regulated.
+| Gives you | Does not give you |
+| --- | --- |
+| Agents gently push apart when they get close. | Hard collision resolution or an overlap guarantee. |
+| Dense groups spread out and flow around each other. | Velocity-based prediction, velocity obstacles or RVO. |
+| A deterministic tie-break for coincident agents. | Deadlock-free routing through crowds or narrow portals. |
+| Tunable spacing via `SeparationWeight` and agent `Radius`. | Any notion of priority, queueing or right-of-way. |
 
-The funnel still produces smooth single-agent paths through portal edges. The
-missing behaviour is social: nothing in Free reads another agent's position or
-velocity during steering.
+Observable consequences:
 
-If your design needs separation, you must provide it outside the runtime, for
-example with spaced spawn points, one-way lanes, or staggered start times. A
-custom post-steering separation job would replace the Free steering contract and
-is not part of the supported Free pipeline.
+- Two agents heading straight at each other can still overlap briefly; the
+  repulsion softens but does not forbid it.
+- A stopped agent does not block or deflect a moving agent beyond the repulsion
+  force.
+- Throughput through a narrow portal is not regulated; agents can bunch up.
+- Only agents whose `BnAgentSteeringActive` enableable component is enabled take
+  part in separation and integration.
+
+If your design needs guaranteed collision-free crowds, you must provide a real
+avoidance solver outside the runtime, for example spaced spawn points, one-way
+lanes, staggered start times, or a custom post-steering avoidance job. That
+replaces the Free steering contract and is not part of the supported Free
+pipeline.
 
 ## No dynamic obstacles
 
@@ -63,7 +79,7 @@ Consequences:
 - Adding or removing blocked regions requires rebuilding the blob and replacing
   the graph singleton.
 - There is no built-in push-out when an agent overlaps a static or moving
-  blocker.
+  blocker. The separation stage only reads other agents, never obstacles.
 
 You can bake a different graph for a different level state, but swapping graphs
 at runtime invalidates existing corridors and can force every agent to repath.
@@ -84,19 +100,19 @@ Consequences:
   per-link flag.
 
 `BnAStar.FindPath` does expose filtered overloads that take a `BnLinkFilter` and
-an optional per-link tag mask array, and `BnLinkFilter` is part of this
-assembly. Using them requires your own job or system: `BnPathfindJob` rewrites
-it with `BnLinkFilter.PassThrough` and no tag masks, so a filtered search is not
+an optional per-link tag mask array, and `BnLinkFilter` is part of this assembly.
+Using them requires your own job or system: `BnPathfindJob` rewrites it with
+`BnLinkFilter.PassThrough` and no tag masks, so a filtered search is not
 available through `BnPathfindingSystem`.
 
 ## Static graph and one owner
 
 Free assumes one static graph per world:
 
-- Exactly one BnBlobMeshGraph singleton. Both systems skip their work when there
+- Exactly one `BnBlobMeshGraph` singleton. The systems skip their work when there
   is no singleton or when more than one exists.
-- A graph must be created before agents request paths. BnPathfindingSystem
-  returns early while graph.Value is not created.
+- A graph must be created before agents request paths. `BnPathfindingSystem`
+  returns early while `graph.Value` is not created.
 - Graph topology is fixed for the lifetime of the blob. Replacing the blob while
   searches are in flight is not supported by the Free systems.
 
@@ -106,9 +122,10 @@ Free stops at the architecture described on this page. If a level needs more,
 the options are:
 
 - Replace or wrap the steering system when agents must stay apart in crowds,
-  queues or narrow corridors. Free has no separation stage to tune.
+  queues or narrow corridors. Free's separation stage softens congestion but
+  cannot guarantee collision-free routing.
 - Replace the pathfinding job when the flat search is the frame-time bottleneck,
-  long routes hit MaxIterations, or paths need a different filter.
+  long routes hit `MaxIterations`, or paths need a different filter.
 - Rebuild and swap the graph blob when obstacles move or the level changes
   without a full rebake. Replacing the blob while searches are in flight is not
   supported by the Free systems.
@@ -116,8 +133,8 @@ the options are:
   job around `BnAStar.FindPath`.
 
 Each option replaces a Free pipeline stage rather than changing a field, because
-the package deliberately has no extension points: the six agent components, the
-five jobs and the two systems are the whole contract.
+the package deliberately has no extension points: the agent components, the jobs
+and the three systems are the whole contract.
 
 To revisit the Free architecture, return to [concepts.md](concepts.md) or
 [configuration.md](configuration.md). For setup, see

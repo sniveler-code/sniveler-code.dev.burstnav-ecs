@@ -1,10 +1,11 @@
 # BurstNav Free
 
 `sniveler-code.dev.burstnav-ecs` is the static navigation package for Unity DOTS. It resolves
-paths with flat A* over a baked polygon graph and moves agents with a kinematic
-funnel. The steady-state pipeline allocates nothing: the graph is a blob asset,
-the search reuses one fixed scratchpad, and the steering jobs write chunk arrays
-only.
+paths with parallel flat A* over a baked polygon graph, stores the smoothed corridor in a
+ping-pong arena that never allocates per frame, and moves agents with funnel steering plus
+smooth acceleration, rotation and spatial-hash separation. The steady-state pipeline allocates
+nothing: the graph is a blob asset, the search reuses a per-thread scratchpad pool, waypoints
+live in one shared arena, and the steering jobs write chunk arrays only.
 
 ## What this package includes
 
@@ -12,31 +13,31 @@ only.
 | --- | --- | --- |
 | Navigation graph | Static polygon graph in a blob asset | `BnMeshGraphBlob`, `BnPolygon`, `BnLinkData` |
 | Graph owner | Singleton component pointing at the blob | `BnBlobMeshGraph` |
-| Search | Flat A* with a fixed iteration budget | `BnAStar`, `BnPathScratchpad`, `BnLinkFilter` |
-| Path storage | Per-agent path slot and waypoint buffer | `BnAgentPath`, `BnPathWaypoint` |
-| Steering | Kinematic funnel over portal edges | `BnFunnel` |
-| Velocity | Kinematic bypass: desired velocity becomes velocity | `KinematicBypassJob` |
+| Graph baking | Grid or arbitrary triangle mesh | `BnMeshAuthoring`, `BnNavMeshAuthoring` |
+| Search | Parallel flat A* with a per-thread scratchpad pool | `BnAStar`, `BnPathScratchpad`, `BnPathScratchpadPool`, `BnLinkFilter` |
+| Path storage | Ping-pong external arena of `float2` waypoints | `BnPathStorageSystem`, `BnPathArena`, `BnAgentPath` |
+| Steering | Funnel over smoothed corners, then smooth accel/rotation | `BnFunnel`, `BnFunnelJob`, `BnAvoidanceSteeringJob` |
+| Separation | Spatial-hash Boids separation between neighbours | `BnSpatialHash`, `BnAvoidanceSteeringJob` |
 | Integration | Position advanced by velocity and delta time | `IntegrateJob` |
-| Environment | Static navmesh only | `BnMeshAuthoring` |
-| Agent authoring | One dominant agent archetype | `BnAgentAuthoring`, `BnAgentSteering` |
+| Agent settings | Shared component: speed, acceleration, turn rate, radius | `BnAgentSettings` |
+| Agent authoring | One dominant agent archetype | `BnAgentAuthoring` |
 
-The package has no local avoidance stage, no moving obstacle store and no
-tag-gated links. Read [limitations.md](Documentation~/limitations.md) before you
-choose the package for a level.
+The package has no moving-obstacle store and no door/area gating in the bundled systems; the
+search API can filter links by tag, but `BnPathfindingSystem` always runs unfiltered. Read
+[limitations.md](Documentation~/limitations.md) before you choose the package for a level.
 
 ## Runtime flow
 
 ```text
-BnAgentPathRequest
-  -> BnPathfindingSystem / BnPathfindJob
-  -> flat A* over BnMeshGraphBlob
-  -> BnAgentPath + BnPathWaypoint buffer
-  -> BnSteeringSystem / BnFunnel
-  -> BnAgentSteering.DesiredVelocity
-  -> KinematicBypassJob
-  -> BnAgentSteering.Velocity
-  -> IntegrateJob
-  -> BnAgentSteering.Position
+BnAgentPathRequest (target written by gameplay, toggle armed)
+  -> BnPathfindingSystem / BnPathfindJob (parallel, per-thread scratchpad)
+  -> flat A* over BnMeshGraphBlob, then BnFunnel.StringPull (SSFA once per path)
+  -> BnPathStorageSystem arena (float2 waypoints) + BnAgentPath slot
+  -> BnSteeringSystem
+       BnFunnelJob            -> BnAgentSteering.DesiredVelocity
+       BnBuildSpatialHashJob + BnAvoidanceSteeringJob
+                              -> separation + smooth accel/rotation -> BnAgentSteering.Velocity
+       IntegrateJob           -> LocalTransform.Position
 ```
 
 ## Samples
@@ -56,9 +57,9 @@ The samples are copied out of `Samples~`, so the package copy stays untouched.
 | --- | --- |
 | [Samples](Documentation~/samples.md) | Import the Free samples, run them and fix common import problems. |
 | [Getting started](Documentation~/getting-started.md) | Import the package, bake a graph, spawn an agent and move it. |
-| [Concepts](Documentation~/concepts.md) | Polygons, portals, scratchpads, waypoint progress and the kinematic bypass. |
-| [Configuration](Documentation~/configuration.md) | Search budget, speed and arrival tuning, Burst settings and assembly references. |
-| [Limitations](Documentation~/limitations.md) | Flat-search limits, missing crowd avoidance and how to extend beyond Free. |
+| [Concepts](Documentation~/concepts.md) | Polygons, portals, scratchpad pools, the path arena, waypoint progress and smooth steering. |
+| [Configuration](Documentation~/configuration.md) | Search budget, speed, acceleration, turn rate, separation and Burst settings. |
+| [Limitations](Documentation~/limitations.md) | Flat-search limits, what the separation stage does and does not do, and how to extend beyond Free. |
 | [API reference](Documentation~/api/Free.md) | Complete Free signatures and field layouts. |
 | [Cookbook](Documentation~/cookbook/Free.md) | End-to-end Free recipes. |
 | [Documentation home](Documentation~/README.md) | Free overview and page map. |
@@ -75,7 +76,9 @@ The samples are copied out of `Samples~`, so the package copy stays untouched.
 
 ## Assembly
 
-The runtime assembly is `SnivelerCode.BurstNav.Runtime` with root namespace `BurstNav`. It has
+The runtime assembly is `SnivelerCode.BurstNav.Runtime` with root namespace `BurstNav`.
+Types live under `BurstNav.Core` (components, search, funnel), `BurstNav.Systems`
+(pathfinding, path storage, steering) and `BurstNav.Authoring` (bakers). It has
 `allowUnsafeCode` enabled and is auto-referenced. It references only Unity DOTS
 assemblies. Gameplay code that uses Free types adds `SnivelerCode.BurstNav.Runtime` to its own
 assembly definition.
@@ -85,5 +88,5 @@ assembly definition.
 This repository contains the Free package only. There is no Pro package, no
 shared documentation folder and no editor tooling: everything a project needs
 is under `Runtime`, `Samples~` and `Tests`. Each package release is a
-self-contained version (`1.1.0` in `package.json`), and the sample import path
+self-contained version (`1.2.0` in `package.json`), and the sample import path
 is `Assets/Samples/BurstNav Free/<version>/`.

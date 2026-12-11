@@ -1,7 +1,7 @@
 {
     "name": "sniveler-code.dev.burstnav-ecs",
     "displayName": "BurstNav Free",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "unity": "2022.3",
     "description": "Zero-allocation navigation and pathfinding for Unity DOTS: flat A*, kinematic funnel steering and a static navmesh.",
 	"license": "MIT",
