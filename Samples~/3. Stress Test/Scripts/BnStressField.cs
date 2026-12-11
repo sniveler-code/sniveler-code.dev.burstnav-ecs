@@ -384,7 +384,7 @@ namespace BurstNav.Samples.StressTest
         }
 
         public static float3 Center(int x, int y, float cellSize, float2 origin) =>
-            new float3(origin.x + (x + 0.5f) * cellSize, origin.y + (y + 0.5f) * cellSize, 0f);
+            new float3(origin.x + (x + 0.5f) * cellSize, 0f, origin.y + (y + 0.5f) * cellSize);
 
         private static BnLinkData Portal(float2 left, float2 right, int target, float2 corner, float size) => new BnLinkData
         {

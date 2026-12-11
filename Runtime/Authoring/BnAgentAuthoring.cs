@@ -1,18 +1,17 @@
+using BurstNav.Core;
 using Unity.Entities;
 using Unity.Mathematics;
 using UnityEngine;
 
-namespace BurstNav
+namespace BurstNav.Authoring
 {
     [DisallowMultipleComponent]
     public sealed class BnAgentAuthoring : MonoBehaviour
     {
-        [Min(0f)]
-        public float MaxSpeed = 5f;
-
-        [Min(0f)]
-        public float Radius = 0.5f;
-
+        [Min(0f)] public float MaxSpeed = 5f;
+        [Min(0f)] public float Radius = 0.5f;
+        [Min(0f)] public float Acceleration = BnAgentSettings.DefaultAcceleration;
+        [Min(0f)] public float RotationSpeed = BnAgentSettings.DefaultRotationSpeed;
         public bool StartActive = true;
     }
 
@@ -22,23 +21,16 @@ namespace BurstNav
         {
             var entity = GetEntity(TransformUsageFlags.Dynamic);
 
-            AddComponent(entity, BnAgentSteering.Idle(
-                new float3(authoring.transform.position),
+            AddSharedComponent(entity, BnAgentSettings.Create(
                 authoring.MaxSpeed,
-                authoring.Radius));
+                authoring.Radius,
+                authoring.Acceleration,
+                authoring.RotationSpeed));
 
-            AddComponent(entity, new BnAgentPath
-            {
-                PathIndex = 0,
-                WaypointCount = 0,
-                Status = BnPathStatus.None,
-            });
-
-            AddBuffer<BnPathWaypoint>(entity);
-
+            AddComponent(entity, BnAgentSteering.Idle());
+            AddComponent(entity, BnAgentPath.Empty);
             AddComponent(entity, new BnAgentPathRequest
             {
-                Start = new float3(authoring.transform.position),
                 Target = new float3(authoring.transform.position),
                 RequestId = 0,
                 StartPoly = -1,

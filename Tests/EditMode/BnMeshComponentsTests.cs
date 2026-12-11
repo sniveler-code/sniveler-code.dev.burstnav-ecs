@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
+using BurstNav.Core;
 using NUnit.Framework;
 using Unity.Burst;
 using Unity.Collections;

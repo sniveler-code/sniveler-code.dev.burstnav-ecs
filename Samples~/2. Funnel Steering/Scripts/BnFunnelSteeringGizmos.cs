@@ -1,6 +1,7 @@
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
+using Unity.Transforms;
 using UnityEngine;
 
 namespace BurstNav.Samples.FunnelSteering
@@ -36,17 +37,27 @@ namespace BurstNav.Samples.FunnelSteering
                 return;
             }
 
+            var storageSystem = world.GetExistingSystemManaged<BnPathStorageSystem>();
+            if (storageSystem == null)
+            {
+                return;
+            }
+
+            storageSystem.GetReadStorage(out var storage, out var dep);
+            dep.Complete();
+
             EnsureQuery(world);
 
             using var entities = _agents.ToEntityArray(Allocator.Temp);
-            using var states = _agents.ToComponentDataArray<BnAgentSteering>(Allocator.Temp);
+            using var transforms = _agents.ToComponentDataArray<LocalTransform>(Allocator.Temp);
 
             Gizmos.color = AgentColor;
-            for (var index = 0; index < states.Length; index++)
+            for (var index = 0; index < transforms.Length; index++)
             {
-                var state = states[index];
-                Gizmos.DrawSphere(new Vector3(state.Position.x, state.Position.y, state.Position.z), math.max(state.Radius, 0.1f));
-                DrawCorridor(world.EntityManager, entities[index]);
+                var entity = entities[index];
+                var position = transforms[index].Position;
+                Gizmos.DrawSphere(position, math.max(world.EntityManager.GetSharedComponent<BnAgentSettings>(entity).Radius, 0.1f));
+                DrawCorridor(world.EntityManager, storage, entity, position.y);
             }
         }
 
@@ -60,42 +71,50 @@ namespace BurstNav.Samples.FunnelSteering
             var cellsX = math.max(Navmesh.CellsX, 1);
             var cellsY = math.max(Navmesh.CellsY, 1);
             var size = math.max(Navmesh.CellSize, 0.01f);
-            var origin = new Vector3(Navmesh.Origin.x, Navmesh.Origin.y, 0f);
+            var origin = new Vector3(Navmesh.Origin.x, 0f, Navmesh.Origin.y);
 
             Gizmos.color = GridColor;
 
             for (var x = 0; x <= cellsX; x++)
             {
                 var bottom = origin + new Vector3(x * size, 0f, 0f);
-                var top = origin + new Vector3(x * size, cellsY * size, 0f);
+                var top = origin + new Vector3(x * size, 0f, cellsY * size);
                 Gizmos.DrawLine(bottom, top);
             }
 
-            for (var y = 0; y <= cellsY; y++)
+            for (var z = 0; z <= cellsY; z++)
             {
-                var left = origin + new Vector3(0f, y * size, 0f);
-                var right = origin + new Vector3(cellsX * size, y * size, 0f);
+                var left = origin + new Vector3(0f, 0f, z * size);
+                var right = origin + new Vector3(cellsX * size, 0f, z * size);
                 Gizmos.DrawLine(left, right);
             }
         }
 
-        private void DrawCorridor(EntityManager entityManager, Entity entity)
+        private void DrawCorridor(EntityManager entityManager, BnPathStorageReadOnly storage, Entity entity, float y)
         {
-            if (!entityManager.Exists(entity) || !entityManager.HasBuffer<BnPathWaypoint>(entity))
+            if (!storage.IsCreated)
             {
                 return;
             }
 
-            var waypoints = entityManager.GetBuffer<BnPathWaypoint>(entity, true);
+            if (!entityManager.Exists(entity) || !entityManager.HasComponent<BnAgentPath>(entity))
+            {
+                return;
+            }
+
+            var path = entityManager.GetComponentData<BnAgentPath>(entity);
+            if (!path.IsFollowable)
+            {
+                return;
+            }
+
             Gizmos.color = PathColor;
 
-            for (var index = 1; index < waypoints.Length; index++)
+            for (var index = 0; index < path.WaypointCount - 1; index++)
             {
-                var previous = waypoints[index - 1].Position;
-                var current = waypoints[index].Position;
-                Gizmos.DrawLine(
-                    new Vector3(previous.x, previous.y, previous.z),
-                    new Vector3(current.x, current.y, current.z));
+                var start = storage.Waypoints[path.PathStartIndex + index];
+                var end = storage.Waypoints[path.PathStartIndex + index + 1];
+                Gizmos.DrawLine(new Vector3(start.x, y, start.y), new Vector3(end.x, y, end.y));
             }
         }
 
@@ -108,7 +127,8 @@ namespace BurstNav.Samples.FunnelSteering
 
             ReleaseQuery();
             _agents = world.EntityManager.CreateEntityQuery(
-                ComponentType.ReadOnly<BnAgentSteering>(),
+                ComponentType.ReadOnly<LocalTransform>(),
+                ComponentType.ReadOnly<BnAgentPath>(),
                 ComponentType.ReadOnly<BnFunnelRoute>());
             _queryWorld = world;
             _hasQuery = true;

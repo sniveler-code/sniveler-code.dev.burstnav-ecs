@@ -45,7 +45,7 @@ corridors as gizmos.
 | `BnFunnelSteeringGraph` | Sample helper that allocates the grid blob and returns it to the bootstrap. |
 | `BnAgentComponents.CreateAgentArchetype` | Creates the dominant agent archetype every agent is spawned from. |
 | `BnAgentSteering`, `BnAgentPath`, `BnAgentPathRequest` | Per-agent steering state, path slot and search request. |
-| `BnPathWaypoint` | Corridor storage the funnel sweeps through. |
+| `BnPathStorageSystem` | Corridor storage the funnel sweeps through. |
 | `BnPathfindingSystem` | Runs flat A* and writes one corridor per agent. |
 | `BnSteeringSystem` | Runs `BnFunnelJob`, the kinematic bypass and integration. |
 | `BnFunnel` | Advances waypoint progress and produces the corner-cutting velocity. |

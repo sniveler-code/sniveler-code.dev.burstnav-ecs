@@ -1,6 +1,7 @@
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
+using Unity.Transforms;
 
 namespace BurstNav.Samples.StressTest
 {
@@ -60,24 +61,22 @@ namespace BurstNav.Samples.StressTest
                 var position = Jitter(BnStressField.Center(spawnCell.x, spawnCell.y, config.CellSize, config.Origin), config.CellSize);
                 var goal = Jitter(BnStressField.Center(goalCell.x, goalCell.y, config.CellSize, config.Origin), config.CellSize);
 
-                var steering = EntityManager.GetComponentData<BnAgentSteering>(agent);
-                steering.Position = position;
-                steering.Velocity = float3.zero;
-                steering.DesiredVelocity = float3.zero;
-                steering.MaxSpeed = math.lerp(3f, 6f, Next(1000) * 0.001f);
-                steering.PathProgress = 0f;
-                steering.PathLength = 0f;
-                steering.WaypointIndex = 0;
-                steering.Flags = BnAgentFlags.None;
-
-                EntityManager.SetComponentData(agent, steering);
+                var transform = EntityManager.GetComponentData<LocalTransform>(agent);
+                transform.Position = position;
+                transform.Rotation = quaternion.RotateX(math.PI * 0.5f);
+                EntityManager.SetComponentData(agent, transform);
+                EntityManager.SetComponentData(agent, BnAgentSteering.Idle());
+                var settings = EntityManager.GetSharedComponent<BnAgentSettings>(agent);
+                settings.MaxSpeed = 3f + Next(4);
+                EntityManager.SetSharedComponent(agent, settings);
                 EntityManager.SetComponentData(agent, new BnAgentPath
                 {
-                    PathIndex = _spawned + index,
+                    PathStartIndex = -1,
                     WaypointCount = 0,
+                    PathIndex = _spawned + index,
                     Status = BnPathStatus.None,
                 });
-                EntityManager.SetComponentData(agent, BnAgentPathRequest.Create(position, goal, 1));
+                EntityManager.SetComponentData(agent, BnAgentPathRequest.Create(goal, 1));
                 EntityManager.SetComponentData(agent, new BnStressRoute { Home = position, Goal = goal });
                 EntityManager.SetComponentEnabled<BnAgentSteeringActive>(agent, true);
                 EntityManager.SetComponentEnabled<BnAgentPathRequestPending>(agent, true);
@@ -95,7 +94,7 @@ namespace BurstNav.Samples.StressTest
         private float3 Jitter(float3 center, float cellSize)
         {
             var offset = new float2(Next(1000) * 0.001f - 0.5f, Next(1000) * 0.001f - 0.5f) * (cellSize * 0.7f);
-            return new float3(center.x + offset.x, center.y + offset.y, center.z);
+            return new float3(center.x + offset.x, center.y, center.z + offset.y);
         }
     }
 }

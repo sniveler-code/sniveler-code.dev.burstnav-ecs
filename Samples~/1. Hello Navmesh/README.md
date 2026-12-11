@@ -42,7 +42,7 @@ requests the opposite corner again.
 | `BnAgentComponents.CreateAgentArchetype` | Creates the dominant agent archetype the bootstrap spawns from. |
 | `BnAgentSteering`, `BnAgentPath`, `BnAgentPathRequest` | Per-agent steering state, path slot and search request. |
 | `BnHelloNavmeshAgent` | Sample marker that scopes the goal system and the gizmos to this demo's agent. |
-| `BnPathWaypoint` | Buffer that holds the corridor polygon by polygon. |
+| `BnPathStorageSystem` | Arena that holds the corridor polygon by polygon. |
 | `BnPathfindingSystem` | Runs flat A* inside `BnPathfindJob` and writes the corridor. |
 | `BnSteeringSystem` | Runs the funnel, the kinematic bypass and the integration jobs. |
 | `BnFunnel` | Turns the corridor portals into a desired velocity. |

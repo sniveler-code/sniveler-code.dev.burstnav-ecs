@@ -1,5 +1,6 @@
 using Unity.Entities;
 using Unity.Mathematics;
+using Unity.Transforms;
 using UnityEngine;
 
 namespace BurstNav.Samples.HelloNavmesh
@@ -46,19 +47,15 @@ namespace BurstNav.Samples.HelloNavmesh
 
             var archetype = BnAgentComponents.CreateAgentArchetype(entityManager);
             var position = new float3(Agent.transform.position);
-            var steering = BnAgentSteering.Idle(position, Agent.MaxSpeed, Agent.Radius);
 
             _agentEntity = entityManager.CreateEntity(archetype);
             entityManager.AddComponent<BnHelloNavmeshAgent>(_agentEntity);
-            entityManager.SetComponentData(_agentEntity, steering);
-            entityManager.SetComponentData(_agentEntity, new BnAgentPath
-            {
-                PathIndex = 0,
-                WaypointCount = 0,
-                Status = BnPathStatus.None,
-            });
+            entityManager.SetComponentData(_agentEntity, LocalTransform.FromPosition(position));
+            entityManager.SetSharedComponent(_agentEntity, BnAgentSettings.Create(Agent.MaxSpeed, Agent.Radius, Agent.Acceleration, Agent.RotationSpeed));
+            entityManager.SetComponentData(_agentEntity, BnAgentSteering.Idle());
+            entityManager.SetComponentData(_agentEntity, BnAgentPath.Empty);
 
-            var request = BnAgentPathRequest.Create(position, position, 1);
+            var request = BnAgentPathRequest.Create(position, 1);
             request.Status = BnPathStatus.None;
 
             entityManager.SetComponentData(_agentEntity, request);

@@ -1,4 +1,5 @@
 using BurstNav;
+using BurstNav.Core;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.Mathematics;

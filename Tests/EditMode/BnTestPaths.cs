@@ -1,4 +1,5 @@
 using System.IO;
+using BurstNav.Core;
 using UnityEditor.PackageManager;
 
 namespace BurstNav.Tests

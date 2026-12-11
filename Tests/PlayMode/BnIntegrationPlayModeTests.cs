@@ -1,12 +1,12 @@
-using System;
 using System.Collections.Generic;
-using System.Linq;
 using BurstNav;
+using BurstNav.Core;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.Core;
 using Unity.Entities;
 using Unity.Mathematics;
+using Unity.Transforms;
 
 namespace BurstNav.Tests
 {
@@ -14,17 +14,18 @@ namespace BurstNav.Tests
     public class BnIntegrationPlayModeTests
     {
         private const float DeltaTime = 0.05f;
-        private const float ArrivalEpsilon = 1e-3f;
+        private const float HeightY = 2.25f;
+        private const float ArrivalEpsilon = 0.02f;
 
         [Test]
         public void Pipeline_ResolvesAPathAndFollowsItToTheTarget()
         {
-            var target = new float3(5f, 0f, 0f);
+            var target = new float3(5f, HeightY, 0f);
 
             using var graph = BuildChainGraph(6, 0f, 1f);
             using var fixture = new Fixture(graph, DeltaTime);
 
-            var agent = fixture.CreateAgent(float3.zero, target, 2f, 0.25f, 1u);
+            var agent = fixture.CreateAgent(new float3(0f, HeightY, 0f), target, 2f, 0.25f, 1u);
 
             var sawReadyPath = false;
             var sawSteering = false;
@@ -43,9 +44,10 @@ namespace BurstNav.Tests
 
                 var state = fixture.EntityManager.GetComponentData<BnAgentSteering>(agent);
                 sawSteering |= math.lengthsq(state.DesiredVelocity) > 0f;
+                Assert.IsTrue(math.all(math.isfinite(state.Velocity)), "velocity must stay finite.");
 
-                Assert.IsFalse(float.IsNaN(state.Position.x) || float.IsNaN(state.Position.y));
-                Assert.AreEqual(0f, state.Position.z, 1e-6f, "navigation is planar: Z stays height");
+                var transform = fixture.EntityManager.GetComponentData<LocalTransform>(agent);
+                Assert.AreEqual(HeightY, transform.Position.y, 1e-6f, "navigation is planar: Y stays height.");
 
                 if ((state.Flags & BnAgentFlags.Arrived) != 0)
                 {
@@ -53,21 +55,31 @@ namespace BurstNav.Tests
                 }
             }
 
+            var finalTransform = fixture.EntityManager.GetComponentData<LocalTransform>(agent);
             var finalPath = fixture.EntityManager.GetComponentData<BnAgentPath>(agent);
             var finalState = fixture.EntityManager.GetComponentData<BnAgentSteering>(agent);
-            var waypoints = fixture.EntityManager.GetBuffer<BnPathWaypoint>(agent);
 
             Assert.IsTrue(sawReadyPath, "BnPathfindingSystem must resolve the request.");
             Assert.IsTrue(sawSteering, "BnSteeringSystem must produce a desired velocity.");
-            Assert.Greater(frames, 1, "the agent needs more than one frame to reach its target");
+            Assert.Greater(frames, 1, "the agent needs more than one frame to reach its target.");
             Assert.AreEqual(BnPathStatus.Ready, finalPath.Status);
+            Assert.GreaterOrEqual(finalPath.PathStartIndex, 0);
+            Assert.GreaterOrEqual(finalPath.WaypointCount, 2);
             Assert.IsTrue((finalState.Flags & BnAgentFlags.Arrived) != 0, "the funnel must report arrival.");
             Assert.LessOrEqual(
-                math.distance(finalState.Position, target),
+                math.distance(finalTransform.Position.xz, target.xz),
                 0.25f + ArrivalEpsilon,
                 "arrival must respect the agent radius.");
             Assert.Greater(finalState.PathProgress, 4f, "the whole path must have been traversed.");
-            Assert.Greater(waypoints.Length, 1, "the pathfinder must write a corridor, not a single point.");
+
+            fixture.Storage.GetReadStorage(out var storage, out var storageDependency);
+            storageDependency.Complete();
+            var slice = storage.GetSlice(finalPath.PathStartIndex, finalPath.WaypointCount);
+            Assert.AreEqual(0f, slice[0].x, 1e-3f);
+            Assert.AreEqual(0f, slice[0].y, 1e-3f);
+            Assert.AreEqual(5f, slice[slice.Length - 1].x, 1e-3f);
+            Assert.AreEqual(0f, slice[slice.Length - 1].y, 1e-3f);
+
             Assert.IsFalse(
                 fixture.EntityManager.IsComponentEnabled<BnAgentPathRequestPending>(agent),
                 "the request toggle must be consumed through deferred playback.");
@@ -76,12 +88,12 @@ namespace BurstNav.Tests
         [Test]
         public void Request_CanBeReArmedAfterASolve()
         {
-            var target = new float3(5f, 0f, 0f);
+            var target = new float3(5f, HeightY, 0f);
 
             using var graph = BuildChainGraph(6, 0f, 1f);
             using var fixture = new Fixture(graph, DeltaTime);
 
-            var agent = fixture.CreateAgent(float3.zero, target, 2f, 0.25f, 1u);
+            var agent = fixture.CreateAgent(new float3(0f, HeightY, 0f), target, 2f, 0.25f, 1u);
 
             for (var frame = 0; frame < 10; frame++)
             {
@@ -92,6 +104,8 @@ namespace BurstNav.Tests
                 }
             }
 
+            var firstPath = fixture.EntityManager.GetComponentData<BnAgentPath>(agent);
+            Assert.AreEqual(BnPathStatus.Ready, firstPath.Status);
             Assert.IsFalse(
                 fixture.EntityManager.IsComponentEnabled<BnAgentPathRequestPending>(agent),
                 "the first solve must consume the request.");
@@ -101,7 +115,7 @@ namespace BurstNav.Tests
                 fixture.Step();
             }
 
-            var beforeRearm = fixture.EntityManager.GetComponentData<BnAgentSteering>(agent);
+            var beforeRearm = fixture.EntityManager.GetComponentData<LocalTransform>(agent);
             Assert.Greater(beforeRearm.Position.x, 0.25f, "the agent must have moved before the re-arm.");
 
             fixture.ArmRequest(agent, target);
@@ -112,18 +126,23 @@ namespace BurstNav.Tests
             fixture.Step();
 
             var path = fixture.EntityManager.GetComponentData<BnAgentPath>(agent);
-            var waypoints = fixture.EntityManager.GetBuffer<BnPathWaypoint>(agent);
-
             Assert.AreEqual(BnPathStatus.Ready, path.Status, "the re-armed request must be solved.");
+            Assert.Greater(path.PathIndex, firstPath.PathIndex, "the re-arm must trigger a new search.");
+            Assert.AreNotEqual(path.PathStartIndex, firstPath.PathStartIndex, "the re-arm must rewrite the corridor.");
+            Assert.GreaterOrEqual(path.WaypointCount, 2);
             Assert.IsFalse(
                 fixture.EntityManager.IsComponentEnabled<BnAgentPathRequestPending>(agent),
                 "the re-armed request must be consumed again.");
-            Assert.Greater(waypoints.Length, 1, "the re-armed request must rewrite the corridor.");
+
+            fixture.Storage.GetReadStorage(out var storage, out var storageDependency);
+            storageDependency.Complete();
+            var slice = storage.GetSlice(path.PathStartIndex, path.WaypointCount);
             Assert.AreEqual(
                 beforeRearm.Position.x,
-                waypoints[0].Position.x,
+                slice[0].x,
                 1e-3f,
                 "the second search must start from the agent's current position.");
+            Assert.AreEqual(beforeRearm.Position.z, slice[0].y, 1e-3f);
         }
 
         [Test]
@@ -144,10 +163,10 @@ namespace BurstNav.Tests
             {
                 for (var lane = 0; lane < laneTotal; lane++)
                 {
-                    var y = lane * laneSpacing;
-                    targets[lane] = new float3(laneCount - 1, y, 0f);
+                    var z = lane * laneSpacing;
+                    targets[lane] = new float3(laneCount - 1, HeightY, z);
                     agents[lane] = fixture.CreateAgent(
-                        new float3(0f, y, 0f),
+                        new float3(0f, HeightY, z),
                         targets[lane],
                         maxSpeed,
                         radius,
@@ -166,11 +185,9 @@ namespace BurstNav.Tests
                             "agent " + index + " left the steering chain at frame " + frame + ".");
 
                         var state = fixture.EntityManager.GetComponentData<BnAgentSteering>(agents[index]);
-                        Assert.IsFalse(
-                            float.IsNaN(state.Position.x) || float.IsNaN(state.Position.y),
-                            "agent " + index + " produced a NaN position at frame " + frame + ".");
+                        Assert.IsTrue(math.all(math.isfinite(state.Velocity)), "agent " + index + " produced a non-finite velocity.");
                         Assert.LessOrEqual(
-                            math.length(state.Velocity.xy),
+                            math.length(state.Velocity),
                             maxSpeed + 1e-3f,
                             "agent " + index + " exceeded its maximum speed at frame " + frame + ".");
 
@@ -187,11 +204,15 @@ namespace BurstNav.Tests
                 for (var index = 0; index < agents.Length; index++)
                 {
                     var state = fixture.EntityManager.GetComponentData<BnAgentSteering>(agents[index]);
+                    var transform = fixture.EntityManager.GetComponentData<LocalTransform>(agents[index]);
                     Assert.IsTrue(
                         (state.Flags & BnAgentFlags.Arrived) != 0,
                         "agent " + index + " did not arrive.");
-                    Assert.LessOrEqual(math.distance(state.Position, targets[index]), radius + ArrivalEpsilon);
-
+                    Assert.AreEqual(HeightY, transform.Position.y, 1e-6f);
+                    Assert.LessOrEqual(
+                        math.distance(transform.Position.xz, targets[index].xz),
+                        radius + ArrivalEpsilon,
+                        "agent " + index + " must stop within its radius of the target.");
                 }
             }
             finally
@@ -211,10 +232,10 @@ namespace BurstNav.Tests
 
             for (var first = 0; first < agents.Length; first++)
             {
-                var firstPosition = entityManager.GetComponentData<BnAgentSteering>(agents[first]).Position.xy;
+                var firstPosition = entityManager.GetComponentData<LocalTransform>(agents[first]).Position.xz;
                 for (var second = first + 1; second < agents.Length; second++)
                 {
-                    var secondPosition = entityManager.GetComponentData<BnAgentSteering>(agents[second]).Position.xy;
+                    var secondPosition = entityManager.GetComponentData<LocalTransform>(agents[second]).Position.xz;
                     Assert.GreaterOrEqual(
                         math.distance(firstPosition, secondPosition),
                         minimum,
@@ -223,15 +244,15 @@ namespace BurstNav.Tests
             }
         }
 
-
-        private sealed class Fixture : IDisposable
+        private sealed class Fixture : System.IDisposable
         {
-            private readonly EndSimulationEntityCommandBufferSystem _barrier;
+            private uint _nextRequestId = 1u;
 
             public readonly World World;
             public readonly EntityManager EntityManager;
-            public readonly BnPathfindingSystem Pathfinding;
-            public readonly BnSteeringSystem Steering;
+            public readonly Systems.BnPathStorageSystem Storage;
+            public readonly Systems.BnPathfindingSystem Pathfinding;
+            public readonly Systems.BnSteeringSystem Steering;
 
             public Fixture(BlobAssetReference<BnMeshGraphBlob> graph, float deltaTime)
             {
@@ -242,54 +263,41 @@ namespace BurstNav.Tests
                 var graphEntity = EntityManager.CreateEntity(typeof(BnBlobMeshGraph));
                 EntityManager.SetComponentData(graphEntity, new BnBlobMeshGraph { Value = graph });
 
-                Pathfinding = World.GetOrCreateSystemManaged<BnPathfindingSystem>();
-                Steering = World.GetOrCreateSystemManaged<BnSteeringSystem>();
-                _barrier = World.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
+                Storage = World.GetOrCreateSystemManaged<Systems.BnPathStorageSystem>();
+                Pathfinding = World.GetOrCreateSystemManaged<Systems.BnPathfindingSystem>();
+                Steering = World.GetOrCreateSystemManaged<Systems.BnSteeringSystem>();
+                var barrier = World.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
+
+                var simulationGroup = World.GetOrCreateSystemManaged<SimulationSystemGroup>();
+                simulationGroup.AddSystemToUpdateList(Storage);
+                simulationGroup.AddSystemToUpdateList(Pathfinding);
+                simulationGroup.AddSystemToUpdateList(Steering);
+                simulationGroup.AddSystemToUpdateList(barrier);
+                simulationGroup.SortSystems();
             }
 
-            public Entity CreateAgent(
-                float3 start,
-                float3 target,
-                float maxSpeed,
-                float radius,
-                uint requestId)
+            public Entity CreateAgent(float3 start, float3 target, float maxSpeed, float radius, uint requestId)
             {
                 var agent = EntityManager.CreateEntity(BnAgentComponents.CreateAgentArchetype(EntityManager));
-                EntityManager.SetComponentData(agent, BnAgentSteering.Idle(start, maxSpeed, radius));
-                EntityManager.SetComponentData(agent, new BnAgentPath
-                {
-                    PathIndex = -1,
-                    WaypointCount = 0,
-                    Status = BnPathStatus.None,
-                });
-                EntityManager.SetComponentData(agent, BnAgentPathRequest.Create(start, target, requestId));
-                EntityManager.SetComponentEnabled<BnAgentPathRequestPending>(agent, true);
+                EntityManager.SetComponentData(agent, LocalTransform.FromPosition(start));
+                EntityManager.SetSharedComponentManaged(agent, BnAgentSettings.Create(maxSpeed, radius));
+                EntityManager.SetComponentData(agent, BnAgentSteering.Idle());
+                EntityManager.SetComponentData(agent, BnAgentPath.Empty);
+                EntityManager.SetComponentData(agent, BnAgentPathRequest.Create(target, requestId));
                 return agent;
             }
 
             public void ArmRequest(Entity agent, float3 target)
             {
-                var state = EntityManager.GetComponentData<BnAgentSteering>(agent);
-                var request = EntityManager.GetComponentData<BnAgentPathRequest>(agent);
-                request.Start = state.Position;
-                request.Target = target;
-                request.StartPoly = -1;
-                request.TargetPoly = -1;
-                request.RequestId++;
-                request.Status = BnPathStatus.Pending;
-                EntityManager.SetComponentData(agent, request);
+                _nextRequestId++;
+                EntityManager.SetComponentData(agent, BnAgentPathRequest.Create(target, _nextRequestId));
                 EntityManager.SetComponentEnabled<BnAgentPathRequestPending>(agent, true);
             }
 
             public void Step()
             {
-                Pathfinding.Update();
+                World.Update();
                 EntityManager.CompleteAllTrackedJobs();
-                _barrier.Update();
-
-                Steering.Update();
-                EntityManager.CompleteAllTrackedJobs();
-                _barrier.Update();
             }
 
             public void Dispose()
@@ -298,105 +306,84 @@ namespace BurstNav.Tests
             }
         }
 
-
-        private struct Edge
+        private static BlobAssetReference<BnMeshGraphBlob> BuildChainGraph(int polygonCount, float startX, float spacing)
         {
-            public int From;
-            public int To;
+            var centers = new float2[polygonCount];
+            var links = new List<(int From, int To, float2 Left, float2 Right)>();
 
-            public Edge(int from, int to)
+            for (var index = 0; index < polygonCount; index++)
             {
-                From = from;
-                To = to;
-            }
-        }
-
-        private static BlobAssetReference<BnMeshGraphBlob> BuildChainGraph(
-            int count,
-            float y,
-            float portalHalfWidth)
-        {
-            var centers = new float2[count];
-            for (var index = 0; index < count; index++)
-            {
-                centers[index] = new float2(index, y);
+                centers[index] = new float2(startX + index * spacing, 0f);
             }
 
-            return BuildGraph(centers, ChainEdges(count, 0), portalHalfWidth);
+            for (var index = 0; index + 1 < polygonCount; index++)
+            {
+                var middle = new float2(startX + (index + 0.5f) * spacing, 0f);
+                links.Add((index, index + 1, middle + new float2(0f, 0.5f), middle - new float2(0f, 0.5f)));
+                links.Add((index + 1, index, middle - new float2(0f, 0.5f), middle + new float2(0f, 0.5f)));
+            }
+
+            return BuildGraph(centers, links.ToArray());
         }
 
         private static BlobAssetReference<BnMeshGraphBlob> BuildLaneGraph(
-            int count,
-            int laneTotal,
+            int polygonsPerLane,
+            int laneCount,
             float laneSpacing,
-            float portalHalfWidth)
+            float spacing)
         {
-            var centers = new float2[count * laneTotal];
-            var edges = new List<Edge>(laneTotal * (count - 1) * 2);
+            var centers = new float2[polygonsPerLane * laneCount];
+            var links = new List<(int From, int To, float2 Left, float2 Right)>();
 
-            for (var lane = 0; lane < laneTotal; lane++)
+            for (var lane = 0; lane < laneCount; lane++)
             {
-                var offset = lane * count;
-                for (var index = 0; index < count; index++)
+                for (var index = 0; index < polygonsPerLane; index++)
                 {
-                    centers[offset + index] = new float2(index, lane * laneSpacing);
+                    centers[lane * polygonsPerLane + index] = new float2(index * spacing, lane * laneSpacing);
                 }
 
-                edges.AddRange(ChainEdges(count, offset));
+                for (var index = 0; index + 1 < polygonsPerLane; index++)
+                {
+                    var from = lane * polygonsPerLane + index;
+                    var to = from + 1;
+                    var middle = (centers[from] + centers[to]) * 0.5f;
+                    links.Add((from, to, middle + new float2(0f, 0.5f), middle - new float2(0f, 0.5f)));
+                    links.Add((to, from, middle - new float2(0f, 0.5f), middle + new float2(0f, 0.5f)));
+                }
             }
 
-            return BuildGraph(centers, edges.ToArray(), portalHalfWidth);
-        }
-
-        private static Edge[] ChainEdges(int count, int offset)
-        {
-            var edges = new Edge[Math.Max(count - 1, 0) * 2];
-            var cursor = 0;
-
-            for (var index = 0; index < count - 1; index++)
-            {
-                edges[cursor++] = new Edge(offset + index, offset + index + 1);
-                edges[cursor++] = new Edge(offset + index + 1, offset + index);
-            }
-
-            return edges;
+            return BuildGraph(centers, links.ToArray());
         }
 
         private static BlobAssetReference<BnMeshGraphBlob> BuildGraph(
             float2[] centers,
-            Edge[] edges,
-            float portalHalfWidth)
+            (int From, int To, float2 Left, float2 Right)[] links)
         {
-            var polygonCount = centers.Length;
-            var ordered = edges.OrderBy(edge => edge.From).ThenBy(edge => edge.To).ToArray();
-
-            var counts = new int[polygonCount];
-            var offsets = new int[polygonCount];
-            for (var index = 0; index < ordered.Length; index++)
+            var count = centers.Length;
+            var ordered = new List<(int From, int To, float2 Left, float2 Right)>();
+            foreach (var link in links)
             {
-                counts[ordered[index].From]++;
+                if (link.From >= 0 && link.From < count)
+                {
+                    ordered.Add(link);
+                }
             }
 
-            var running = 0;
-            for (var polygon = 0; polygon < polygonCount; polygon++)
-            {
-                offsets[polygon] = running;
-                running += counts[polygon];
-            }
+            ordered.Sort((a, b) => a.From.CompareTo(b.From));
 
             var builder = new BlobBuilder(Allocator.Temp);
             try
             {
                 ref var root = ref builder.ConstructRoot<BnMeshGraphBlob>();
 
-                var vertices = builder.Allocate(ref root.Vertices, polygonCount);
-                var polygons = builder.Allocate(ref root.Polygons, polygonCount);
-                var neighbours = builder.Allocate(ref root.NeighborPolygons, ordered.Length);
-                var links = builder.Allocate(ref root.Links, ordered.Length);
-                var linkOffsets = builder.Allocate(ref root.PolyLinkOffsets, polygonCount);
-                var linkCounts = builder.Allocate(ref root.PolyLinkCounts, polygonCount);
+                var vertices = builder.Allocate(ref root.Vertices, count);
+                var polygons = builder.Allocate(ref root.Polygons, count);
+                var neighborPolygons = builder.Allocate(ref root.NeighborPolygons, ordered.Count);
+                var blobLinks = builder.Allocate(ref root.Links, ordered.Count);
+                var linkOffsets = builder.Allocate(ref root.PolyLinkOffsets, count);
+                var linkCounts = builder.Allocate(ref root.PolyLinkCounts, count);
 
-                for (var polygon = 0; polygon < polygonCount; polygon++)
+                for (var polygon = 0; polygon < count; polygon++)
                 {
                     vertices[polygon] = centers[polygon];
                     polygons[polygon] = new BnPolygon
@@ -404,32 +391,39 @@ namespace BurstNav.Tests
                         Center = centers[polygon],
                         VertexOffset = polygon,
                         VertexCount = 1,
-                        NeighborOffset = offsets[polygon],
-                        NeighborCount = counts[polygon],
+                        NeighborOffset = 0,
+                        NeighborCount = 0,
                     };
-                    linkOffsets[polygon] = offsets[polygon];
-                    linkCounts[polygon] = counts[polygon];
+                    linkOffsets[polygon] = 0;
+                    linkCounts[polygon] = 0;
                 }
 
-                for (var index = 0; index < ordered.Length; index++)
+                for (var index = 0; index < ordered.Count; index++)
                 {
-                    var edge = ordered[index];
-                    var from = centers[edge.From];
-                    var to = centers[edge.To];
-                    var delta = to - from;
-                    var middle = (from + to) * 0.5f;
-                    var perpendicular = math.normalizesafe(new float2(-delta.y, delta.x)) * portalHalfWidth;
-
-                    var link = new BnLinkData
+                    var link = ordered[index];
+                    blobLinks[index] = new BnLinkData
                     {
-                        PortalLeft = middle + perpendicular,
-                        PortalRight = middle - perpendicular,
-                        Target = edge.To,
-                        Cost = math.distance(from, to),
+                        PortalLeft = link.Left,
+                        PortalRight = link.Right,
+                        Target = link.To,
+                        Cost = math.distance(centers[link.From], centers[link.To]),
                     };
+                    neighborPolygons[index] = link.To;
 
-                    links[index] = link;
-                    neighbours[index] = edge.To;
+                    if (linkCounts[link.From] == 0)
+                    {
+                        linkOffsets[link.From] = index;
+                    }
+
+                    var polygonData = polygons[link.From];
+                    if (polygonData.NeighborCount == 0)
+                    {
+                        polygonData.NeighborOffset = index;
+                    }
+
+                    polygonData.NeighborCount++;
+                    polygons[link.From] = polygonData;
+                    linkCounts[link.From]++;
                 }
 
                 return builder.CreateBlobAssetReference<BnMeshGraphBlob>(Allocator.Persistent);

@@ -88,7 +88,7 @@ failed paths.
 | `BnBlobMeshGraph` | Singleton component that owns the blob. |
 | `BnAgentComponents.CreateAgentArchetype` | Archetype contract the prefab extends with `BnStressRoute`. |
 | `BnAgentSteering`, `BnAgentPath`, `BnAgentPathRequest` | Per-agent steering state, path slot and search request. |
-| `BnPathWaypoint` | Corridor storage the funnel sweeps through. |
+| `BnPathStorageSystem` | Corridor storage the funnel sweeps through. |
 | `BnPathfindingSystem` | Runs flat A* and writes one corridor per request. |
 | `BnSteeringSystem` | Runs `BnFunnelJob`, the kinematic bypass and integration. |
 | `BnFunnel` | Turns the corridor portals into a desired velocity. |

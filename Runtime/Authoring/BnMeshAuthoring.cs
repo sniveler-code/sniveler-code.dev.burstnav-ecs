@@ -1,22 +1,17 @@
+using BurstNav.Core;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
 using UnityEngine;
 
-namespace BurstNav
+namespace BurstNav.Authoring
 {
     [DisallowMultipleComponent]
     public sealed class BnMeshAuthoring : MonoBehaviour
     {
-        [Min(1)]
-        public int CellsX = 4;
-
-        [Min(1)]
-        public int CellsY = 4;
-
-        [Min(0.01f)]
-        public float CellSize = 1f;
-
+        [Min(1)] public int CellsX = 4;
+        [Min(1)] public int CellsY = 4;
+        [Min(0.01f)] public float CellSize = 1f;
         public Vector2 Origin = Vector2.zero;
     }
 
@@ -29,7 +24,7 @@ namespace BurstNav
             var graph = BuildGraph(authoring.CellsX, authoring.CellsY, authoring.CellSize, origin);
 
             AddBlobAsset(ref graph, out _);
-            AddComponent(entity, new BnBlobMeshGraph { Value = graph });
+            AddComponent(entity, new BnBlobMeshGraph {Value = graph});
         }
 
         public static BlobAssetReference<BnMeshGraphBlob> BuildGraph(
@@ -80,25 +75,29 @@ namespace BurstNav
                         if (x + 1 < xCount)
                         {
                             neighbors[neighborIndex++] = polygon + 1;
-                            links[linkIndex++] = Portal(new float2(size, 0f), new float2(size, size), polygon + 1, corner, size);
+                            links[linkIndex++] = Portal(new float2(size, 0f), new float2(size, size), polygon + 1,
+                                corner, size);
                         }
 
                         if (x > 0)
                         {
                             neighbors[neighborIndex++] = polygon - 1;
-                            links[linkIndex++] = Portal(new float2(0f, size), new float2(0f, 0f), polygon - 1, corner, size);
+                            links[linkIndex++] = Portal(new float2(0f, size), new float2(0f, 0f), polygon - 1, corner,
+                                size);
                         }
 
                         if (y + 1 < yCount)
                         {
                             neighbors[neighborIndex++] = polygon + xCount;
-                            links[linkIndex++] = Portal(new float2(0f, size), new float2(size, size), polygon + xCount, corner, size);
+                            links[linkIndex++] = Portal(new float2(0f, size), new float2(size, size), polygon + xCount,
+                                corner, size);
                         }
 
                         if (y > 0)
                         {
                             neighbors[neighborIndex++] = polygon - xCount;
-                            links[linkIndex++] = Portal(new float2(size, 0f), new float2(0f, 0f), polygon - xCount, corner, size);
+                            links[linkIndex++] = Portal(new float2(size, 0f), new float2(0f, 0f), polygon - xCount,
+                                corner, size);
                         }
 
                         polygons[polygon] = new BnPolygon
@@ -123,7 +122,7 @@ namespace BurstNav
             }
         }
 
-        private static BnLinkData Portal(float2 left, float2 right, int target, float2 corner, float size) => new BnLinkData
+        private static BnLinkData Portal(float2 left, float2 right, int target, float2 corner, float size) => new()
         {
             PortalLeft = corner + left,
             PortalRight = corner + right,

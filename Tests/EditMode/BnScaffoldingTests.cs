@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using BurstNav.Core;
 using NUnit.Framework;
 using UnityEditor.PackageManager;
 using UnityEngine;

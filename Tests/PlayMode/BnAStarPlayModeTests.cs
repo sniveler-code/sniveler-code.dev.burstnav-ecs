@@ -1,3 +1,4 @@
+using BurstNav.Core;
 using NUnit.Framework;
 using Unity.Burst;
 using Unity.Collections;

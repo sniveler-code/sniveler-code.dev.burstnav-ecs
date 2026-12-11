@@ -1,10 +1,12 @@
 using BurstNav;
+using BurstNav.Core;
 using NUnit.Framework;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Jobs;
 using Unity.Mathematics;
+using Unity.Transforms;
 
 namespace BurstNav.Tests
 {
@@ -16,10 +18,9 @@ namespace BurstNav.Tests
         {
             var moving = math.lengthsq(steering.DesiredVelocity) > 0f;
             var velocity = math.select(steering.Velocity, steering.DesiredVelocity, moving);
-            var position = steering.Position + velocity * deltaTime;
             var progress = math.mad(math.length(velocity), deltaTime, steering.PathProgress);
             var normalised = math.select(0f, math.saturate(progress * math.rcp(steering.PathLength)), steering.PathLength > 0f);
-            return math.length(position) + normalised;
+            return math.length(velocity * deltaTime) + normalised;
         }
 
         private delegate float StepSteeringDelegate(BnAgentSteering steering, float deltaTime);
@@ -30,11 +31,48 @@ namespace BurstNav.Tests
             var function = BurstCompiler.CompileFunctionPointer<StepSteeringDelegate>(StepSteering);
             Assert.IsTrue(function.IsCreated);
 
-            var steering = BnAgentSteering.Idle(new float3(1f, 0f, 2f), 5f, 0.5f);
-            steering.DesiredVelocity = new float3(0f, 0f, 3f);
+            var steering = BnAgentSteering.Idle();
+            steering.DesiredVelocity = new float2(0f, 3f);
             steering.PathLength = 10f;
 
-            Assert.AreEqual(3.6400549f + 0.15f, function.Invoke(steering, 0.5f), 1e-4f);
+            Assert.AreEqual(1.65f, function.Invoke(steering, 0.5f), 1e-4f);
+        }
+
+        [Test]
+        public void PathAndRequest_UseTheExternalStorageContract()
+        {
+            using (var world = new World("BnAgentComponentsPlayModeTests"))
+            {
+                var entityManager = world.EntityManager;
+                var entity = entityManager.CreateEntity(BnAgentComponents.CreateAgentArchetype(entityManager));
+
+                var empty = BnAgentPath.Empty;
+                Assert.AreEqual(-1, empty.PathStartIndex);
+                Assert.AreEqual(0, empty.WaypointCount);
+                Assert.IsFalse(empty.IsFollowable);
+                entityManager.SetComponentData(entity, empty);
+
+                var request = BnAgentPathRequest.Create(new float3(4f, 2.25f, 0f), 7u);
+                Assert.AreEqual(new float3(4f, 2.25f, 0f), request.Target);
+                Assert.AreEqual(7u, request.RequestId);
+                Assert.AreEqual(-1, request.StartPoly);
+                Assert.AreEqual(-1, request.TargetPoly);
+                Assert.AreEqual(BnPathStatus.Pending, request.Status);
+                entityManager.SetComponentData(entity, request);
+
+                entityManager.SetComponentData(entity, new BnAgentPath
+                {
+                    PathStartIndex = 128,
+                    WaypointCount = 6,
+                    PathIndex = 1,
+                    Status = BnPathStatus.Ready,
+                });
+
+                var path = entityManager.GetComponentData<BnAgentPath>(entity);
+                Assert.AreEqual(128, path.PathStartIndex);
+                Assert.AreEqual(6, path.WaypointCount);
+                Assert.IsTrue(path.IsFollowable);
+            }
         }
 
         [Test]
@@ -48,6 +86,17 @@ namespace BurstNav.Tests
                 {
                     entityManager.CreateEntity(BnAgentComponents.CreateAgentArchetype(entityManager), entities);
                     var archetype = entityManager.GetChunk(entities[0]).Archetype;
+
+                    for (var i = 0; i < entities.Length; i++)
+                    {
+                        entityManager.SetComponentData(entities[i], LocalTransform.FromPosition(new float3(i, 3.5f, i * 2f)));
+                        entityManager.SetSharedComponentManaged(entities[i], BnAgentSettings.Create(3f + i, 0.5f));
+                    }
+
+                    Assert.AreEqual(
+                        new float3(511f, 3.5f, 1022f),
+                        entityManager.GetComponentData<LocalTransform>(entities[511]).Position);
+                    Assert.AreEqual(514f, entityManager.GetSharedComponentManaged<BnAgentSettings>(entities[511]).MaxSpeed);
 
                     entityManager.SetComponentEnabled<BnAgentSteeringActive>(entities[17], false);
                     Assert.IsFalse(entityManager.IsComponentEnabled<BnAgentSteeringActive>(entities[17]));
@@ -83,8 +132,8 @@ namespace BurstNav.Tests
                     entityManager.CreateEntity(BnAgentComponents.CreateAgentArchetype(entityManager), entities);
                     for (var i = 0; i < entities.Length; i++)
                     {
-                        var steering = BnAgentSteering.Idle(new float3(i, 0f, 0f), 4f, 0.5f);
-                        steering.DesiredVelocity = new float3(0f, 0f, 1f);
+                        var steering = BnAgentSteering.Idle();
+                        steering.DesiredVelocity = new float2(0f, 1f);
                         steering.PathLength = 8f;
                         steering.Flags = BnAgentFlags.Following;
                         steeringArray[i] = steering;
@@ -97,7 +146,7 @@ namespace BurstNav.Tests
                     }.Schedule(steeringArray.Length, 64);
                     job.Complete();
 
-                    Assert.AreEqual(new float3(511f, 0f, 0.5f), steeringArray[511].Position);
+                    Assert.AreEqual(new float2(0f, 1f), steeringArray[511].Velocity);
                     Assert.AreEqual(0.5f, steeringArray[123].PathProgress, 1e-5f);
                     Assert.AreEqual(0.0625f, steeringArray[123].NormalizedProgress, 1e-5f);
                     Assert.IsTrue(steeringArray[0].HasPath);
@@ -120,7 +169,6 @@ namespace BurstNav.Tests
             {
                 var steering = Steering[index];
                 steering.Velocity = steering.DesiredVelocity;
-                steering.Position += steering.Velocity * DeltaTime;
                 steering.PathProgress = math.mad(math.length(steering.Velocity), DeltaTime, steering.PathProgress);
                 Steering[index] = steering;
             }

@@ -1,15 +1,15 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
+using BurstNav;
+using BurstNav.Core;
 using NUnit.Framework;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Entities;
-using Unity.Jobs;
 using Unity.Mathematics;
-using UnityEngine;
 
 namespace BurstNav.Tests
 {
@@ -18,525 +18,474 @@ namespace BurstNav.Tests
         private const string SourceRelativePath = "Runtime/Core/BnFunnel.cs";
 
         [Test]
-        public void GetNextWaypoint_StraightCorridor_ReturnsTheFarTarget()
+        public void StringPull_StraightCorridor_ReturnsStartAndTargetOnly()
         {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-
-            var next = BnFunnel.GetNextWaypoint(ref graph.Value, waypoints, 0, float3.zero, new float3(4f, 0f, 0f));
-
-            Assert.AreEqual(4f, next.x, 1e-4f);
-            Assert.AreEqual(0f, next.y, 1e-4f);
-        }
-
-        [Test]
-        public void GetNextWaypoint_STurn_StopsAtTheFirstPortalCorner()
-        {
-            using var graph = BuildGraph(new[]
+            var corridor = StraightCorridor(5);
+            using var graph = corridor.Graph;
+            using var polygons = corridor.Corridor;
+            var output = new NativeArray<float2>(8, Allocator.Temp);
+            try
             {
-                (Left: new float2(1f, 1f), Right: new float2(1f, -1f)),
-                (Left: new float2(-1f, 2f), Right: new float2(0f, 2f)),
-            });
-            using var waypoints = Waypoints(
-                (new float3(0f, 0f, 0f), float3.zero, 0),
-                (new float3(1f, 0f, 0f), float3.zero, 1),
-                (new float3(1f, 3f, 0f), float3.zero, -1));
+                var count = BnFunnel.StringPull(
+                    ref graph.Value,
+                    in polygons,
+                    polygons.Length,
+                    new float2(0f, 0f),
+                    new float2(4f, 0f),
+                    ref output);
 
-            var next = BnFunnel.GetNextWaypoint(ref graph.Value, waypoints, 0, float3.zero, new float3(1f, 3f, 0f));
-
-            Assert.AreEqual(1f, next.x, 1e-4f, "The funnel must steer at the portal corner, not through the wall.");
-            Assert.AreEqual(1f, next.y, 1e-4f);
-        }
-
-        [Test]
-        public void GetNextWaypoint_RestartsAfterPassedPortals()
-        {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-
-            var next = BnFunnel.GetNextWaypoint(ref graph.Value, waypoints, 2, new float3(2f, 0f, 0f), new float3(4f, 0f, 0f));
-
-            Assert.AreEqual(4f, next.x, 1e-4f, "Starting past the first portals must not pull the agent back.");
-        }
-
-        [Test]
-        public void GetNextWaypoint_SkipsPortalCollapsedOntoTheApex()
-        {
-            using var graph = BuildGraph(new[]
+                Assert.AreEqual(2, count, "A straight corridor must not introduce intermediate corners.");
+                Assert.AreEqual(0f, output[0].x, 1e-5f);
+                Assert.AreEqual(0f, output[0].y, 1e-5f);
+                Assert.AreEqual(4f, output[count - 1].x, 1e-5f);
+                Assert.AreEqual(0f, output[count - 1].y, 1e-5f);
+            }
+            finally
             {
-                (Left: new float2(0f, 0f), Right: new float2(0f, 0f)),
-                (Left: new float2(1f, 1f), Right: new float2(1f, -1f)),
-            });
-            using var waypoints = Waypoints(
-                (float3.zero, float3.zero, 0),
-                (new float3(1f, 0f, 0f), float3.zero, 1),
-                (new float3(2f, 0f, 0f), float3.zero, -1));
-
-            var next = BnFunnel.GetNextWaypoint(ref graph.Value, waypoints, 0, float3.zero, new float3(2f, 0f, 0f));
-
-            Assert.AreEqual(2f, next.x, 1e-4f, "A portal on the apex must not stall the funnel.");
-            Assert.IsTrue(math.all(math.isfinite(next)), "The funnel returned a non-finite waypoint.");
+                output.Dispose();
+            }
         }
 
         [Test]
-        public void GetNextWaypoint_SkipsPortalWhenTheApexSitsOnOneEndpoint()
+        public void StringPull_STurn_SteersAroundTheCorner()
         {
-            using var graph = BuildGraph(new[]
+            var centers = new[] { new float2(0f, 0f), new float2(0f, 2f), new float2(2f, 2f) };
+            var links = new[]
             {
-                (Left: new float2(0f, 0f), Right: new float2(0f, 2f)),
-                (Left: new float2(2f, 0f), Right: new float2(2f, 2f)),
-            });
-            using var waypoints = Waypoints(
-                (float3.zero, float3.zero, 0),
-                (new float3(1f, 0f, 0f), float3.zero, 1),
-                (new float3(3f, 0f, 0f), float3.zero, -1));
-
-            var next = BnFunnel.GetNextWaypoint(ref graph.Value, waypoints, 0, float3.zero, new float3(3f, 0f, 0f));
-
-            Assert.Greater(math.distance(next, float3.zero), 0.5f,
-                "An apex on a portal endpoint must steer away instead of returning the apex as the corner.");
-        }
-
-        [Test]
-        public void GetNextWaypoint_FallsBackToExitPoint_WhenTheLinkIsMissing()
-        {
-            using var graph = BuildGraph(StraightPortals(1));
-            using var waypoints = Waypoints(
-                (float3.zero, new float3(1f, 0.25f, 0f), -1),
-                (new float3(2f, 0f, 0f), float3.zero, -1));
-
-            var next = BnFunnel.GetNextWaypoint(ref graph.Value, waypoints, 0, float3.zero, new float3(2f, 0f, 0f));
-
-            Assert.IsTrue(math.all(math.isfinite(next)), "The funnel returned a non-finite waypoint.");
-            Assert.Greater(next.x, 0f, "The fallback exit point must still make progress.");
-        }
-
-        [Test]
-        public void AdvancePathProgress_CrossesAPortalWhenTheAgentStandsOnItsCorner()
-        {
-            using var graph = BuildGraph(new[] { (new float2(3f, 3f), new float2(3f, 4f)) });
-            using var waypoints = Waypoints(
-                (new float3(3.36f, 3.36f, 0f), new float3(3f, 3.5f, 0f), 0),
-                (new float3(2.5f, 3.5f, 0f), float3.zero, -1));
-
-            var steering = BnAgentSteering.Idle(new float3(3f, 3f, 0f), 3f, 0.2f);
-            var path = new BnAgentPath
-            {
-                PathIndex = 0,
-                WaypointCount = 2,
-                Status = BnPathStatus.Ready,
+                (0, 1, new float2(-0.25f, 1f), new float2(0.25f, 1f)),
+                (1, 2, new float2(1f, 1.75f), new float2(1f, 2.25f)),
             };
 
-            var index = BnFunnel.AdvancePathProgress(ref steering, ref path, waypoints, ref graph.Value, 0.2f);
-
-            Assert.AreEqual(1, index, "An agent standing on a portal corner must count that portal as passed.");
-            Assert.Greater(steering.PathProgress, 0f, "Crossing a portal must report completed length.");
-        }
-
-        [Test]
-        public void AdvancePathProgress_DoesNotSkipADegenerateCorridor()
-        {
-            using var graph = BuildGraph(new (float2 Left, float2 Right)[0]);
-            using var waypoints = Waypoints(
-                (new float3(0f, 0f, 0f), float3.zero, -1),
-                (new float3(1f, 0f, 0f), float3.zero, -1),
-                (new float3(2f, 0f, 0f), float3.zero, -1),
-                (new float3(3f, 0f, 0f), float3.zero, -1));
-
-            var steering = BnAgentSteering.Idle(new float3(0f, 0f, 0f), 3f, 0.2f);
-            var path = new BnAgentPath { PathIndex = 0, WaypointCount = 4, Status = BnPathStatus.Ready };
-
-            var index = BnFunnel.AdvancePathProgress(ref steering, ref path, waypoints, ref graph.Value, 0.2f);
-
-            Assert.AreEqual(0, index, "A corridor without graph portals must not be skipped in one step.");
-            Assert.AreEqual(0f, steering.PathProgress, 1e-5f);
-        }
-
-        [Test]
-        public void AdvancePathProgress_WalksAPointOnlyCorridorLikeAGraphCorridor()
-        {
-            using var graph = BuildGraph(new (float2 Left, float2 Right)[0]);
-            using var waypoints = Waypoints(
-                (new float3(0f, 0f, 0f), float3.zero, -1),
-                (new float3(1f, 0f, 0f), float3.zero, -1),
-                (new float3(2f, 0f, 0f), float3.zero, -1),
-                (new float3(3f, 0f, 0f), float3.zero, -1));
-
-            var steering = BnAgentSteering.Idle(new float3(2.25f, 0f, 0f), 3f, 0.2f);
-            var path = new BnAgentPath { PathIndex = 0, WaypointCount = 4, Status = BnPathStatus.Ready };
-
-            var index = BnFunnel.AdvancePathProgress(ref steering, ref path, waypoints, ref graph.Value, 0.2f);
-
-            Assert.AreEqual(2, index, "A portal without a graph link must still be crossed along the travel direction.");
-            Assert.AreEqual(2f, steering.PathProgress, 1e-4f);
-        }
-
-        [Test]
-        public void AdvancePathProgress_RewindsAStaleIndexFromAPreviousPath()
-        {
-            using var graph = BuildGraph(StraightPortals(3));
-            using var waypoints = StraightWaypoints(4);
-
-            var steering = BnAgentSteering.Idle(new float3(0.1f, 0f, 0f), 3f, 0.2f);
-            steering.WaypointIndex = 3;
-            var path = new BnAgentPath { PathIndex = 0, WaypointCount = 4, Status = BnPathStatus.Ready };
-
-            var index = BnFunnel.AdvancePathProgress(ref steering, ref path, waypoints, ref graph.Value, 0.2f);
-
-            Assert.AreEqual(0, index, "An index left over from a previous corridor must rewind to the agent position.");
-            Assert.AreEqual(0f, steering.PathProgress, 1e-5f);
-        }
-
-        [Test]
-        public void Solve_StraightPath_OutputsMaxSpeedAlongTheCorridor()
-        {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-            var steering = BnAgentSteering.Idle(float3.zero, 5f, 0.25f);
-            var path = ReadyPath(waypoints.Length);
-
-            BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value);
-
-            Assert.AreEqual(5f, steering.DesiredVelocity.x, 1e-4f);
-            Assert.AreEqual(0f, steering.DesiredVelocity.y, 1e-4f);
-            Assert.AreEqual(0f, steering.DesiredVelocity.z, 1e-6f, "Steering is planar: XY navigated, Z is height.");
-            Assert.AreEqual(0, steering.WaypointIndex);
-            Assert.AreEqual(0f, steering.PathProgress);
-            Assert.AreEqual(4f, steering.PathLength, 1e-4f, "PathLength must cover the whole waypoint chain.");
-            Assert.IsTrue((steering.Flags & BnAgentFlags.Following) != 0);
-            Assert.IsTrue((steering.Flags & BnAgentFlags.Arrived) == 0);
-        }
-
-        [Test]
-        public void Solve_WalksACorridorInAGoldenWaypointSequence()
-        {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-
-            var positions = new[] { 0f, 0.6f, 1.6f, 2.6f, 3.6f, 4f };
-            var goldenIndices = new[] { 0, 1, 2, 3, 4, 4 };
-            var next = new float3(4f, 0f, 0f);
-
-            for (var step = 0; step < positions.Length; step++)
+            using var graph = BuildGraph(centers, links);
+            using var polygons = new NativeArray<int>(new[] { 0, 1, 2 }, Allocator.Temp);
+            var output = new NativeArray<float2>(8, Allocator.Temp);
+            try
             {
-                var steering = BnAgentSteering.Idle(new float3(positions[step], 0f, 0f), 4f, 0.2f);
-                var path = ReadyPath(waypoints.Length);
-
-                BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value);
-
-                Assert.AreEqual(
-                    goldenIndices[step],
-                    steering.WaypointIndex,
-                    "Unexpected waypoint index at corridor step " + step + ".");
-                Assert.AreEqual(goldenIndices[step], steering.PathProgress, 1e-4f, "Progress must equal the completed corridor segments.");
-
-                var waypoint = BnFunnel.GetNextWaypoint(
+                var count = BnFunnel.StringPull(
                     ref graph.Value,
-                    waypoints,
-                    steering.WaypointIndex,
-                    steering.Position,
-                    next);
-                Assert.AreEqual(4f, waypoint.x, 1e-4f, "A straight corridor must aim at the far target.");
-                Assert.AreEqual(0f, waypoint.y, 1e-4f);
+                    in polygons,
+                    3,
+                    new float2(0f, 0f),
+                    new float2(2f, 2f),
+                    ref output);
 
-                if (step < positions.Length - 1)
+                Assert.GreaterOrEqual(count, 3, "The funnel must bend around the corner instead of cutting through the wall.");
+                Assert.AreEqual(0f, output[0].x, 1e-5f);
+                Assert.AreEqual(0f, output[0].y, 1e-5f);
+                Assert.AreEqual(2f, output[count - 1].x, 1e-5f);
+                Assert.AreEqual(2f, output[count - 1].y, 1e-5f);
+
+                for (var i = 0; i < count; i++)
                 {
-                    Assert.AreEqual(4f, steering.DesiredVelocity.x, 1e-4f);
-                    Assert.AreEqual(0f, steering.DesiredVelocity.y, 1e-4f);
-                    Assert.IsTrue((steering.Flags & BnAgentFlags.Arrived) == 0);
+                    Assert.IsTrue(math.all(math.isfinite(output[i])));
                 }
-                else
-                {
-                    Assert.AreEqual(0f, math.length(steering.DesiredVelocity), 1e-5f);
-                    Assert.IsTrue((steering.Flags & BnAgentFlags.Arrived) != 0);
-                }
+            }
+            finally
+            {
+                output.Dispose();
             }
         }
 
         [Test]
-        public void Solve_IsDeterministic_AcrossRepeatedRuns()
+        public void StringPull_SinglePolygon_ReturnsEndpointsAndHandlesDegenerateCounts()
         {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-
-            BnAgentSteering SolveOnce()
+            using var graph = BuildGraph(new[] { new float2(1f, 1f) }, Array.Empty<(int, int, float2, float2)>());
+            using var polygons = new NativeArray<int>(new[] { 0 }, Allocator.Temp);
+            var output = new NativeArray<float2>(4, Allocator.Temp);
+            var emptyOutput = new NativeArray<float2>(0, Allocator.Temp);
+            try
             {
-                var steering = BnAgentSteering.Idle(new float3(1.2f, 0f, 0f), 4f, 0.2f);
-                var path = ReadyPath(waypoints.Length);
-                BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value);
-                return steering;
+                var moved = BnFunnel.StringPull(
+                    ref graph.Value,
+                    in polygons,
+                    1,
+                    new float2(0f, 0f),
+                    new float2(3f, 4f),
+                    ref output);
+                Assert.AreEqual(2, moved);
+                Assert.AreEqual(0f, output[0].x, 1e-5f);
+                Assert.AreEqual(3f, output[1].x, 1e-5f);
+                Assert.AreEqual(4f, output[1].y, 1e-5f);
+
+                var same = BnFunnel.StringPull(
+                    ref graph.Value,
+                    in polygons,
+                    1,
+                    new float2(1f, 1f),
+                    new float2(1f, 1f),
+                    ref output);
+                Assert.AreEqual(1, same);
+
+                Assert.AreEqual(0, BnFunnel.StringPull(ref graph.Value, in polygons, 0, float2.zero, new float2(1f, 1f), ref output));
+
+                Assert.AreEqual(0, BnFunnel.StringPull(ref graph.Value, in polygons, 1, float2.zero, new float2(1f, 1f), ref emptyOutput));
             }
-
-            var baseline = SolveOnce();
-            Assert.AreEqual(1, baseline.WaypointIndex, "The baseline walk must cross the first portal.");
-            Assert.AreEqual(4f, baseline.DesiredVelocity.x, 1e-4f);
-
-            for (var run = 0; run < 8; run++)
+            finally
             {
-                var repeat = SolveOnce();
-
-                Assert.AreEqual(baseline.WaypointIndex, repeat.WaypointIndex, "WaypointIndex drifted on run " + run + ".");
-                Assert.AreEqual(baseline.Flags, repeat.Flags, "Agent flags drifted on run " + run + ".");
-                Assert.AreEqual(baseline.PathProgress, repeat.PathProgress, 0f, "PathProgress must be bit-identical.");
-                Assert.AreEqual(baseline.PathLength, repeat.PathLength, 0f, "PathLength must be bit-identical.");
-                Assert.AreEqual(baseline.DesiredVelocity.x, repeat.DesiredVelocity.x, 0f, "Desired X must be bit-identical.");
-                Assert.AreEqual(baseline.DesiredVelocity.y, repeat.DesiredVelocity.y, 0f, "Desired Y must be bit-identical.");
-                Assert.AreEqual(baseline.DesiredVelocity.z, repeat.DesiredVelocity.z, 0f, "Desired Z must be bit-identical.");
+                output.Dispose();
+                emptyOutput.Dispose();
             }
         }
 
         [Test]
-        public void Solve_AdvancesWaypointIndex_WhenTheAgentPassesAPortal()
+        public void StringPull_LargeCorridor_NeverExceedsOutputCapacity()
         {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-            var steering = BnAgentSteering.Idle(new float3(1.2f, 0f, 0f), 4f, 0.2f);
-            var path = ReadyPath(waypoints.Length);
+            var polygonCount = 12;
+            var centers = new float2[polygonCount];
+            var links = new List<(int From, int To, float2 Left, float2 Right)>();
+            for (var i = 0; i < polygonCount; i++)
+            {
+                centers[i] = new float2(i, (i % 2) * 2f);
+            }
 
-            BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value);
+            for (var i = 0; i + 1 < polygonCount; i++)
+            {
+                var from = centers[i];
+                var to = centers[i + 1];
+                var middle = (from + to) * 0.5f;
+                var delta = to - from;
+                var perpendicular = math.normalizesafe(new float2(-delta.y, delta.x)) * 0.5f;
+                links.Add((i, i + 1, middle + perpendicular, middle - perpendicular));
+                links.Add((i + 1, i, middle - perpendicular, middle + perpendicular));
+            }
 
-            Assert.AreEqual(1, steering.WaypointIndex, "Portal 0 at x = 0.5 has been crossed.");
-            Assert.AreEqual(1f, steering.PathProgress, 1e-4f, "Progress must equal the completed segment.");
+            var polygonIndices = new int[polygonCount];
+            for (var i = 0; i < polygonCount; i++)
+            {
+                polygonIndices[i] = i;
+            }
+
+            using var graph = BuildGraph(centers, links.ToArray());
+            using var polygons = new NativeArray<int>(polygonIndices, Allocator.Temp);
+
+            var output = new NativeArray<float2>(8, Allocator.Temp);
+            try
+            {
+                var count = BnFunnel.StringPull(
+                    ref graph.Value,
+                    in polygons,
+                    polygonCount,
+                    centers[0],
+                    centers[polygonCount - 1],
+                    ref output);
+
+                Assert.GreaterOrEqual(count, 2);
+                Assert.LessOrEqual(count, output.Length, "The output capacity must never be exceeded.");
+                Assert.AreEqual(centers[0].x, output[0].x, 1e-5f);
+                Assert.AreEqual(centers[0].y, output[0].y, 1e-5f);
+                for (var i = 0; i < count; i++)
+                {
+                    Assert.IsTrue(math.all(math.isfinite(output[i])));
+                }
+            }
+            finally
+            {
+                output.Dispose();
+            }
+        }
+
+        [Test]
+        public void StringPull_RunsUnderBurst()
+        {
+            var corridor = StraightCorridor(5);
+            using var graph = corridor.Graph;
+            using var polygons = corridor.Corridor;
+            var output = new NativeArray<float2>(8, Allocator.TempJob);
+            try
+            {
+                var pull = BurstCompiler.CompileFunctionPointer<StringPullProbeDelegate>(BnFunnel.StringPull);
+
+                var count = pull.Invoke(ref graph.Value, in polygons, polygons.Length, new float2(0f, 0f), new float2(4f, 0f), ref output);
+
+                Assert.AreEqual(2, count);
+                Assert.AreEqual(0f, output[0].x, 1e-5f);
+                Assert.AreEqual(4f, output[count - 1].x, 1e-5f);
+            }
+            finally
+            {
+                output.Dispose();
+            }
+        }
+
+        [Test]
+        public void Solve_StraightPath_SteersAtMaxSpeed()
+        {
+            using var waypoints = StraightLine(5);
+            var steering = BnAgentSteering.Idle();
+            var path = MakePath(5);
+            var settings = BnAgentSettings.Create(4f, 0.5f);
+
+            BnFunnel.Solve(ref steering, ref path, in settings, new float2(1.2f, 0f), in waypoints, 0.2f);
+
+            Assert.AreEqual(4f, steering.DesiredVelocity.x, 1e-4f);
+            Assert.AreEqual(0f, steering.DesiredVelocity.y, 1e-4f);
+            Assert.AreEqual(2, steering.WaypointIndex);
+            Assert.AreEqual(2f, steering.PathProgress, 1e-4f);
+            Assert.AreEqual(4f, steering.PathLength, 1e-4f);
+            Assert.IsTrue((steering.Flags & BnAgentFlags.Following) != 0);
+            Assert.IsTrue((steering.Flags & BnAgentFlags.CornerCached) != 0);
+            Assert.IsFalse((steering.Flags & BnAgentFlags.Arrived) != 0);
+        }
+
+        [Test]
+        public void Solve_ArrivalAtFinalCorner_ClearsVelocityAndRaisesArrived()
+        {
+            using var waypoints = StraightLine(2);
+            var steering = BnAgentSteering.Idle();
+            var path = MakePath(2);
+            var settings = BnAgentSettings.Create(4f, 0.5f);
+
+            BnFunnel.Solve(ref steering, ref path, in settings, new float2(1f, 0f), in waypoints, 0.2f);
+
+            Assert.Less(math.length(steering.DesiredVelocity), 1e-4f);
+            Assert.AreEqual(1, steering.WaypointIndex);
+            Assert.AreEqual(1f, steering.PathProgress, 1e-4f);
+            Assert.AreEqual(1f, steering.PathLength, 1e-4f);
+            Assert.IsTrue((steering.Flags & BnAgentFlags.Arrived) != 0);
+            Assert.IsTrue((steering.Flags & BnAgentFlags.Following) != 0);
+        }
+
+        [Test]
+        public void Solve_Progress_ReflectsCompletedSegments()
+        {
+            using var waypoints = StraightLine(5);
+            var steering = BnAgentSteering.Idle();
+            var path = MakePath(5);
+            var settings = BnAgentSettings.Create(4f, 0.1f);
+
+            BnFunnel.Solve(ref steering, ref path, in settings, new float2(1.05f, 0f), in waypoints, 0.2f);
+
+            Assert.AreEqual(2, steering.WaypointIndex);
+            Assert.AreEqual(2f, steering.PathProgress, 1e-4f);
+            Assert.AreEqual(4f, steering.PathLength, 1e-4f);
             Assert.AreEqual(4f, steering.DesiredVelocity.x, 1e-4f);
         }
 
         [Test]
-        public void Solve_AdvancesAcrossEveryPassedPortal()
+        public void Solve_SpeedClamp_PreventsOvershoot()
         {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-            var steering = BnAgentSteering.Idle(new float3(3.6f, 0f, 0f), 4f, 0.2f);
-            var path = ReadyPath(waypoints.Length);
+            using var waypoints = StraightLine(2);
+            var steering = BnAgentSteering.Idle();
+            var path = MakePath(2);
+            var settings = BnAgentSettings.Create(100f, 0.05f);
 
-            BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value);
-
-            Assert.AreEqual(4, steering.WaypointIndex, "Portals at x = 0.5, 1.5, 2.5 and 3.5 have been crossed.");
-            Assert.AreEqual(4f, steering.PathProgress, 1e-4f);
-        }
-
-        [Test]
-        public void Solve_Arrival_ClearsDesiredVelocityAndRaisesArrived()
-        {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-            var steering = BnAgentSteering.Idle(new float3(4f, 0f, 0f), 4f, 0.2f);
-            var path = ReadyPath(waypoints.Length);
-
-            BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value);
-
-            Assert.AreEqual(4, steering.WaypointIndex);
-            Assert.AreEqual(0f, math.length(steering.DesiredVelocity), 1e-5f);
-            Assert.IsTrue((steering.Flags & BnAgentFlags.Arrived) != 0);
-        }
-
-        [Test]
-        public void Solve_ClampsSpeedSoTheAgentCannotOvershoot()
-        {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-            var steering = BnAgentSteering.Idle(new float3(3.9f, 0f, 0f), 100f, 0.01f);
-            var path = ReadyPath(waypoints.Length);
-
-            BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value, 0.1f);
+            BnFunnel.Solve(ref steering, ref path, in settings, new float2(0.9f, 0f), in waypoints, 0.1f);
 
             Assert.AreEqual(1f, steering.DesiredVelocity.x, 1e-3f);
+            Assert.AreEqual(0f, steering.DesiredVelocity.y, 1e-6f);
+            Assert.IsFalse((steering.Flags & BnAgentFlags.Arrived) != 0);
         }
 
         [Test]
-        public void Solve_NotFollowablePath_ClearsSteeringState()
+        public void Solve_UnfollowablePath_ClearsSteeringState()
         {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-            var steering = BnAgentSteering.Idle(float3.zero, 4f, 0.2f);
-            steering.DesiredVelocity = new float3(9f, 9f, 0f);
-            steering.Flags = BnAgentFlags.Following | BnAgentFlags.Arrived;
-            var path = new BnAgentPath { WaypointCount = waypoints.Length, Status = BnPathStatus.Pending };
-
-            BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value);
-
-            Assert.AreEqual(0f, math.length(steering.DesiredVelocity), 1e-6f);
-            Assert.IsTrue((steering.Flags & BnAgentFlags.Following) == 0);
-            Assert.IsTrue((steering.Flags & BnAgentFlags.Arrived) == 0);
-        }
-
-        [Test]
-        public void Solve_EmptyBuffer_ProducesNoVelocity()
-        {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = new NativeArray<BnPathWaypoint>(0, Allocator.TempJob);
-            var steering = BnAgentSteering.Idle(float3.zero, 4f, 0.2f);
-            var path = ReadyPath(0);
-
-            BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value);
-
-            Assert.AreEqual(0f, math.length(steering.DesiredVelocity), 1e-6f);
-        }
-
-        [Test]
-        public void AdvancePathProgress_ReturnsTheNewIndexAndProgress()
-        {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-            var steering = BnAgentSteering.Idle(new float3(2.1f, 0f, 0f), 4f, 0.2f);
-            var path = ReadyPath(waypoints.Length);
-
-            var index = BnFunnel.AdvancePathProgress(ref steering, ref path, waypoints, ref graph.Value, 0.05f);
-
-            Assert.AreEqual(2, index);
-            Assert.AreEqual(2, steering.WaypointIndex);
-            Assert.AreEqual(2f, steering.PathProgress, 1e-4f);
-            Assert.AreEqual(4f, steering.PathLength, 1e-4f);
-        }
-
-        [Test]
-        public void Solve_ReadsACorridorFromAnEcsBuffer()
-        {
-            using var graph = BuildGraph(StraightPortals(4));
-            var world = new World("BnFunnelBufferTest");
-            try
+            using var waypoints = StraightLine(5);
+            var steering = BnAgentSteering.Idle();
+            steering.DesiredVelocity = new float2(9f, 9f);
+            steering.Flags = BnAgentFlags.Following | BnAgentFlags.Arrived | BnAgentFlags.CornerCached;
+            var path = new BnAgentPath
             {
-                var entity = world.EntityManager.CreateEntity();
-                var buffer = world.EntityManager.AddBuffer<BnPathWaypoint>(entity);
-                var source = StraightWaypoints(5);
-                try
-                {
-                    for (var index = 0; index < source.Length; index++)
-                    {
-                        buffer.Add(source[index]);
-                    }
-                }
-                finally
-                {
-                    source.Dispose();
-                }
+                PathStartIndex = 0,
+                WaypointCount = 5,
+                PathIndex = 0,
+                Status = BnPathStatus.Pending,
+            };
+            var settings = BnAgentSettings.Default;
 
-                var steering = BnAgentSteering.Idle(new float3(1.2f, 0f, 0f), 4f, 0.2f);
-                var path = ReadyPath(buffer.Length);
-                BnFunnel.Solve(ref steering, ref path, buffer, ref graph.Value);
+            BnFunnel.Solve(ref steering, ref path, in settings, float2.zero, in waypoints, 0.2f);
 
-                Assert.AreEqual(1, steering.WaypointIndex);
-                Assert.AreEqual(4f, steering.DesiredVelocity.x, 1e-4f);
-            }
-            finally
-            {
-                world.Dispose();
-            }
+            Assert.AreEqual(float2.zero, steering.DesiredVelocity);
+            Assert.AreEqual(BnAgentFlags.None, steering.Flags);
+        }
+
+        [Test]
+        public void Solve_EmptyWaypoints_ProducesNoVelocity()
+        {
+            using var waypoints = new NativeArray<float2>(0, Allocator.Temp);
+            var steering = BnAgentSteering.Idle();
+            steering.DesiredVelocity = new float2(7f, 7f);
+            steering.Flags = BnAgentFlags.Following | BnAgentFlags.CornerCached;
+            var path = MakePath(5);
+            var settings = BnAgentSettings.Default;
+
+            BnFunnel.Solve(ref steering, ref path, in settings, float2.zero, in waypoints, 0.2f);
+
+            Assert.AreEqual(float2.zero, steering.DesiredVelocity);
+            Assert.AreEqual(BnAgentFlags.None, steering.Flags);
+        }
+
+        [Test]
+        public void Solve_Deterministic_RepeatedRunsAreBitIdentical()
+        {
+            using var waypoints = StraightLine(5);
+            var path = MakePath(5);
+            var settings = BnAgentSettings.Create(4f, 0.5f);
+            var position = new float2(1.2f, 0f);
+
+            var first = BnAgentSteering.Idle();
+            var second = BnAgentSteering.Idle();
+
+            BnFunnel.Solve(ref first, ref path, in settings, position, in waypoints, 0.2f);
+            BnFunnel.Solve(ref second, ref path, in settings, position, in waypoints, 0.2f);
+
+            Assert.AreEqual(first.DesiredVelocity.x, second.DesiredVelocity.x, 0f);
+            Assert.AreEqual(first.DesiredVelocity.y, second.DesiredVelocity.y, 0f);
+            Assert.AreEqual(first.Velocity.x, second.Velocity.x, 0f);
+            Assert.AreEqual(first.Velocity.y, second.Velocity.y, 0f);
+            Assert.AreEqual(first.CachedCorner.x, second.CachedCorner.x, 0f);
+            Assert.AreEqual(first.CachedCorner.y, second.CachedCorner.y, 0f);
+            Assert.AreEqual(first.PathProgress, second.PathProgress, 0f);
+            Assert.AreEqual(first.PathLength, second.PathLength, 0f);
+            Assert.AreEqual(first.WaypointIndex, second.WaypointIndex);
+            Assert.AreEqual(first.CachedPathIndex, second.CachedPathIndex);
+            Assert.AreEqual(first.CachedWaypointCount, second.CachedWaypointCount);
+            Assert.AreEqual(first.Flags, second.Flags);
         }
 
         [Test]
         public void Solve_DoesNotAllocateManagedMemory()
         {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
+            using var waypoints = StraightLine(5);
+            var path = MakePath(5);
+            var settings = BnAgentSettings.Create(4f, 0.5f);
+            var position = new float2(1.2f, 0f);
 
-            for (var warmup = 0; warmup < 4; warmup++)
+            var warmup = BnAgentSteering.Idle();
+            BnFunnel.Solve(ref warmup, ref path, in settings, position, in waypoints, 0.2f);
+
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 64; i++)
             {
-                var warmSteering = BnAgentSteering.Idle(float3.zero, 4f, 0.2f);
-                var warmPath = ReadyPath(waypoints.Length);
-                BnFunnel.Solve(ref warmSteering, ref warmPath, waypoints, ref graph.Value);
+                var state = BnAgentSteering.Idle();
+                BnFunnel.Solve(ref state, ref path, in settings, position, in waypoints, 0.2f);
             }
 
-            var steering = BnAgentSteering.Idle(float3.zero, 4f, 0.2f);
-            var path = ReadyPath(waypoints.Length);
-            var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-            for (var iteration = 0; iteration < 64; iteration++)
-            {
-                BnFunnel.Solve(ref steering, ref path, waypoints, ref graph.Value, 1f / 60f);
-            }
-
-            var allocatedAfter = GC.GetAllocatedBytesForCurrentThread();
-            Assert.AreEqual(0, allocatedAfter - allocatedBefore, "BnFunnel.Solve allocated managed memory.");
+            Assert.AreEqual(0, GC.GetAllocatedBytesForCurrentThread() - before, "Solve must stay allocation-free.");
         }
 
         [Test]
         public void Solve_RunsUnderBurst()
         {
-            using var graph = BuildGraph(StraightPortals(4));
-            using var waypoints = StraightWaypoints(5);
-            using var result = new NativeArray<float>(3, Allocator.TempJob);
+            using var waypoints = StraightLine(5);
+            var settings = BnAgentSettings.Create(4f, 0.5f);
+            var steering = BnAgentSteering.Idle();
+            var path = MakePath(5);
 
-            new FunnelJob
-            {
-                Graph = graph,
-                Waypoints = waypoints,
-                Result = result,
-            }.Schedule().Complete();
+            var solve = BurstCompiler.CompileFunctionPointer<SolveProbeDelegate>(BnFunnel.Solve);
 
-            Assert.AreEqual(4f, result[0], 1e-4f, "Burst-compiled funnel produced the wrong desired velocity.");
-            Assert.AreEqual(0f, result[1], 1e-4f);
-            Assert.AreEqual(0f, result[2], "Burst-compiled funnel advanced the path incorrectly.");
+            solve.Invoke(ref steering, ref path, in settings, new float2(1.2f, 0f), in waypoints, 0.2f);
+
+            Assert.AreEqual(4f, steering.DesiredVelocity.x, 1e-4f);
+            Assert.AreEqual(2, steering.WaypointIndex);
+            Assert.IsTrue((steering.Flags & BnAgentFlags.Following) != 0);
         }
 
         [Test]
-        public void Solve_RunsUnderBurst_WithAnEcsBuffer()
+        public void Solve_CornerCache_SteersAtCachedCornerWithoutReevaluating()
         {
-            using var graph = BuildGraph(StraightPortals(4));
-            var world = new World("BnFunnelBurstBufferTest");
-            var result = new NativeArray<float>(3, Allocator.TempJob);
-            try
-            {
-                var entity = world.EntityManager.CreateEntity();
-                var buffer = world.EntityManager.AddBuffer<BnPathWaypoint>(entity);
-                var source = StraightWaypoints(5);
-                try
-                {
-                    for (var index = 0; index < source.Length; index++)
-                    {
-                        buffer.Add(source[index]);
-                    }
-                }
-                finally
-                {
-                    source.Dispose();
-                }
+            using var waypoints = StraightLine(3);
+            var steering = BnAgentSteering.Idle();
+            var path = MakePath(3);
+            var settings = BnAgentSettings.Create(4f, 0.1f);
+            var start = new float2(0f, 0f);
 
-                new BufferFunnelJob
-                {
-                    Graph = graph,
-                    Waypoints = buffer,
-                    Result = result,
-                }.Schedule().Complete();
+            BnFunnel.Solve(ref steering, ref path, in settings, start, in waypoints, 0.2f);
+            Assert.AreEqual(1f, steering.CachedCorner.x, 1e-4f);
+            Assert.AreEqual(0f, steering.CachedCorner.y, 1e-4f);
 
-                Assert.AreEqual(4f, result[0], 1e-4f, "The Burst-compiled ECS-buffer funnel produced the wrong velocity.");
-                Assert.AreEqual(0f, result[1], 1e-4f);
-                Assert.AreEqual(0f, result[2]);
-            }
-            finally
-            {
-                result.Dispose();
-                world.Dispose();
-            }
+            steering.CachedCorner = new float2(-4f, 3f);
+
+            BnFunnel.Solve(ref steering, ref path, in settings, start, in waypoints, 0.2f);
+
+            Assert.AreEqual(-3.2f, steering.DesiredVelocity.x, 1e-4f);
+            Assert.AreEqual(2.4f, steering.DesiredVelocity.y, 1e-4f);
+            Assert.AreEqual(-4f, steering.CachedCorner.x, 1e-4f);
+            Assert.AreEqual(3f, steering.CachedCorner.y, 1e-4f);
+            Assert.IsTrue((steering.Flags & BnAgentFlags.CornerCached) != 0);
+            Assert.IsTrue((steering.Flags & BnAgentFlags.Following) != 0);
+            Assert.IsFalse((steering.Flags & BnAgentFlags.Arrived) != 0);
         }
 
         [Test]
-        public void Contract_SolveIsStaticBurstCompiledAndTakesComponentReferences()
+        public void Solve_CornerCache_RefreshesWhenAgentReachesCorner()
         {
-            var solves = typeof(BnFunnel)
-                .GetMethods(BindingFlags.Public | BindingFlags.Static)
-                .Where(method => method.Name == "Solve")
-                .ToArray();
+            using var waypoints = StraightLine(3);
+            var steering = BnAgentSteering.Idle();
+            var path = MakePath(3);
+            var settings = BnAgentSettings.Create(4f, 0.1f);
 
-            Assert.IsNotEmpty(solves, "BnFunnel.Solve is missing.");
-            foreach (var method in solves)
+            BnFunnel.Solve(ref steering, ref path, in settings, new float2(0f, 0f), in waypoints, 0.2f);
+            var staleCorner = steering.CachedCorner;
+
+            BnFunnel.Solve(ref steering, ref path, in settings, new float2(1f, 0f), in waypoints, 0.2f);
+
+            Assert.Greater(math.distance(steering.CachedCorner, staleCorner), 1e-3f, "Reaching the cached corner must refresh the cache.");
+            Assert.AreEqual(2f, steering.CachedCorner.x, 1e-4f);
+            Assert.AreEqual(0f, steering.CachedCorner.y, 1e-4f);
+            Assert.AreEqual(2, steering.WaypointIndex);
+            Assert.AreEqual(2f, steering.PathProgress, 1e-4f);
+        }
+
+        [Test]
+        public void Solve_CornerCache_InvalidatedWhenPathChanges()
+        {
+            using var oldWaypoints = StraightLine(3);
+            using var newWaypoints = new NativeArray<float2>(new[] { new float2(0f, 0f), new float2(5f, 0f), new float2(10f, 0f) }, Allocator.Temp);
+
+            var steering = BnAgentSteering.Idle();
+            var path = MakePath(3, 7);
+            var settings = BnAgentSettings.Create(4f, 0.1f);
+            var start = new float2(0f, 0f);
+
+            BnFunnel.Solve(ref steering, ref path, in settings, start, in oldWaypoints, 0.2f);
+            Assert.AreEqual(7, steering.CachedPathIndex);
+            Assert.AreEqual(1f, steering.CachedCorner.x, 1e-4f);
+
+            path.PathIndex = 8;
+
+            BnFunnel.Solve(ref steering, ref path, in settings, start, in newWaypoints, 0.2f);
+
+            Assert.AreEqual(8, steering.CachedPathIndex, "A new path index must invalidate the cached corner.");
+            Assert.AreEqual(5f, steering.CachedCorner.x, 1e-4f);
+            Assert.Greater(math.distance(steering.CachedCorner, new float2(1f, 0f)), 1e-3f);
+        }
+
+        [Test]
+        public void AdvancePathProgress_ContinuesFromTheCurrentIndex()
+        {
+            using var waypoints = StraightLine(5);
+            var steering = BnAgentSteering.Idle();
+            steering.WaypointIndex = 1;
+            var path = MakePath(5);
+
+            var index = BnFunnel.AdvancePathProgress(ref steering, ref path, new float2(1.05f, 0f), in waypoints, 0.1f);
+
+            Assert.AreEqual(2, index);
+            Assert.AreEqual(2, steering.WaypointIndex);
+            Assert.AreEqual(4f, steering.PathLength, 1e-4f);
+            Assert.AreEqual(2f, steering.PathProgress, 1e-4f);
+        }
+
+        [Test]
+        public void AdvancePathProgress_EmptyPathResetsState()
+        {
+            using var waypoints = new NativeArray<float2>(0, Allocator.Temp);
+            var steering = BnAgentSteering.Idle();
+            steering.WaypointIndex = 3;
+            steering.PathProgress = 9f;
+            var path = new BnAgentPath
             {
-                Assert.AreEqual(typeof(void), method.ReturnType);
-                Assert.IsNotNull(
-                    method.GetCustomAttribute<BurstCompileAttribute>(),
-                    "Every Solve overload must be marked [BurstCompile].");
+                PathStartIndex = 0,
+                WaypointCount = 0,
+                PathIndex = 0,
+                Status = BnPathStatus.None,
+            };
 
-                var parameters = method.GetParameters();
-                Assert.AreEqual(typeof(BnAgentSteering).MakeByRefType(), parameters[0].ParameterType);
-                Assert.AreEqual(typeof(BnAgentPath).MakeByRefType(), parameters[1].ParameterType);
-                Assert.IsTrue(
-                    parameters.Any(parameter => parameter.ParameterType == typeof(BnMeshGraphBlob).MakeByRefType()),
-                    "Solve must take the graph blob by reference.");
-            }
+            var index = BnFunnel.AdvancePathProgress(ref steering, ref path, float2.zero, in waypoints, 0.5f);
 
-            Assert.IsTrue(
-                typeof(BnFunnel)
-                    .GetMethods(BindingFlags.Public | BindingFlags.Static)
-                    .Any(method => method.Name == "GetNextWaypoint"),
-                "BnFunnel.GetNextWaypoint is missing.");
+            Assert.AreEqual(0, index);
+            Assert.AreEqual(0, steering.WaypointIndex);
+            Assert.AreEqual(0f, steering.PathProgress, 1e-6f);
         }
 
         [Test]
@@ -544,35 +493,29 @@ namespace BurstNav.Tests
         {
             var source = ReadSource();
 
-            foreach (var managed in new[] { "Mathf.", "Vector2", "Vector3", "UnityEngine", "System.Math" })
-            {
-                Assert.IsFalse(source.Contains(managed), "BnFunnel.cs must not use " + managed);
-            }
-
             StringAssert.Contains("using Unity.Mathematics;", source);
-            StringAssert.Contains("math.select", source);
+            foreach (var forbidden in new[] { "Mathf.", "UnityEngine", "Vector2", "Vector3", "Quaternion", "System.Math" })
+            {
+                Assert.IsFalse(source.Contains(forbidden), "The funnel must not reference " + forbidden + ".");
+            }
         }
 
         [Test]
-        public void Source_HotLoopBodiesAreBranchFree()
+        public void Source_HotHelpersAreBranchFree()
         {
             var source = ReadSource();
 
-            foreach (var method in new[] { "Sweep", "Advance", "CompletedLength" })
+            foreach (var methodName in new[] { "Advance", "CompletedLength", "ResolvePortal", "SteerToward" })
             {
-                var body = ExtractMethodBody(source, method);
-                Assert.IsFalse(Regex.IsMatch(body, @"\bif\s*\("), method + " must not branch on data.");
-                Assert.IsFalse(Regex.IsMatch(body, @"\bswitch\s*\("), method + " must not switch.");
-                Assert.IsFalse(Regex.IsMatch(body, @"\belse\b"), method + " must not use else.");
-                Assert.IsFalse(Regex.IsMatch(body, @"\?\s*\w+\s*:"), method + " must not use a ternary.");
+                var body = ExtractMethodBody(source, methodName);
+                Assert.IsFalse(Regex.IsMatch(body, @"\bif\b"), methodName + " must stay branch-free.");
+                Assert.IsFalse(Regex.IsMatch(body, @"\belse\b"), methodName + " must stay branch-free.");
+                Assert.IsFalse(Regex.IsMatch(body, @"\bswitch\b"), methodName + " must stay branch-free.");
+                Assert.IsFalse(body.Contains("?"), methodName + " must not use ternaries.");
             }
 
-            var sweep = ExtractMethodBody(source, "Sweep");
-            StringAssert.Contains("math.select", sweep);
-            Assert.GreaterOrEqual(
-                Regex.Matches(sweep, "math.select").Count,
-                6,
-                "The sweep must select every left/right/pinch decision instead of branching.");
+            StringAssert.Contains("math.select", ExtractMethodBody(source, "CompletedLength"));
+            StringAssert.Contains("math.select", ExtractMethodBody(source, "SteerToward"));
         }
 
         [Test]
@@ -580,9 +523,9 @@ namespace BurstNav.Tests
         {
             var source = ReadSource();
 
-            foreach (var allocation in new[] { "new NativeArray", "Allocator.", "GC.", "ToArray", "List<" })
+            foreach (var forbidden in new[] { "new NativeArray", "Allocator.", "GC.", ".ToArray(", "new List<", "stackalloc" })
             {
-                Assert.IsFalse(source.Contains(allocation), "BnFunnel.cs must not allocate (" + allocation + ").");
+                Assert.IsFalse(source.Contains(forbidden), "The funnel must not allocate: " + forbidden);
             }
         }
 
@@ -590,74 +533,168 @@ namespace BurstNav.Tests
         public void Source_StaysTierAgnostic()
         {
             var source = ReadSource();
-
-            Assert.IsFalse(Regex.IsMatch(source, @"^\s*#\s*(?:if|elif)", RegexOptions.Multiline), "BnFunnel.cs must not use conditionals.");
+            Assert.IsFalse(
+                Regex.IsMatch(source, @"^\s*#\s*(?:if|elif)", RegexOptions.Multiline),
+                "The funnel must not use tier conditionals.");
         }
 
-
-        private static string ReadSource() => File.ReadAllText(AssetPath(SourceRelativePath));
-
-        private static string AssetPath(string relative) => BnTestPaths.Package(relative);
-
-        private static BnAgentPath ReadyPath(int waypointCount) => new BnAgentPath
+        [Test]
+        public void Contract_FunnelApi_MatchesTheStorageBackedPipeline()
         {
-            PathIndex = 0,
-            WaypointCount = waypointCount,
-            Status = BnPathStatus.Ready,
-        };
+            var funnel = typeof(BnFunnel);
 
-        private static (float2 Left, float2 Right)[] StraightPortals(int count)
-        {
-            var portals = new (float2 Left, float2 Right)[count];
-            for (var index = 0; index < count; index++)
+            var stringPull = funnel.GetMethod("StringPull");
+            Assert.IsNotNull(stringPull, "StringPull must exist.");
+            Assert.IsTrue(stringPull.IsStatic);
+            Assert.AreEqual(typeof(int), stringPull.ReturnType);
+            Assert.IsNotNull(stringPull.GetCustomAttribute<BurstCompileAttribute>());
+
+            var stringPullParameters = stringPull.GetParameters();
+            Assert.AreEqual(6, stringPullParameters.Length);
+            Assert.AreEqual(typeof(BnMeshGraphBlob).MakeByRefType(), stringPullParameters[0].ParameterType);
+            Assert.AreEqual(typeof(NativeArray<int>).MakeByRefType(), stringPullParameters[1].ParameterType);
+            Assert.AreEqual(typeof(int), stringPullParameters[2].ParameterType);
+            Assert.AreEqual(typeof(float2).MakeByRefType(), stringPullParameters[3].ParameterType);
+            Assert.AreEqual(typeof(float2).MakeByRefType(), stringPullParameters[4].ParameterType);
+            Assert.AreEqual(typeof(NativeArray<float2>).MakeByRefType(), stringPullParameters[5].ParameterType);
+
+            var solve = funnel.GetMethod("Solve", new[]
             {
-                var center = new float2(index + 0.5f, 0f);
-                portals[index] = (center + new float2(0f, 1f), center - new float2(0f, 1f));
+                typeof(BnAgentSteering).MakeByRefType(),
+                typeof(BnAgentPath).MakeByRefType(),
+                typeof(BnAgentSettings).MakeByRefType(),
+                typeof(float2).MakeByRefType(),
+                typeof(NativeArray<float2>).MakeByRefType(),
+                typeof(float),
+            });
+            Assert.IsNotNull(solve, "The storage-backed Solve overload must exist.");
+            Assert.IsTrue(solve.IsStatic);
+            Assert.AreEqual(typeof(void), solve.ReturnType);
+            Assert.IsNotNull(solve.GetCustomAttribute<BurstCompileAttribute>());
+
+            var solveZeroDt = funnel.GetMethod("Solve", new[]
+            {
+                typeof(BnAgentSteering).MakeByRefType(),
+                typeof(BnAgentPath).MakeByRefType(),
+                typeof(BnAgentSettings).MakeByRefType(),
+                typeof(float2).MakeByRefType(),
+                typeof(NativeArray<float2>).MakeByRefType(),
+            });
+            Assert.IsNotNull(solveZeroDt, "The zero-delta-time Solve overload must exist.");
+            Assert.IsNotNull(solveZeroDt.GetCustomAttribute<BurstCompileAttribute>());
+
+            var advance = funnel.GetMethod("AdvancePathProgress");
+            Assert.IsNotNull(advance, "AdvancePathProgress must exist.");
+            Assert.AreEqual(typeof(int), advance.ReturnType);
+            Assert.AreEqual(5, advance.GetParameters().Length);
+
+            Assert.IsNull(funnel.GetMethod("GetNextWaypoint"), "The waypoint-walking API must be gone.");
+        }
+
+        private struct StraightCorridorGraph
+        {
+            public BlobAssetReference<BnMeshGraphBlob> Graph;
+            public NativeArray<int> Corridor;
+        }
+
+        private static StraightCorridorGraph StraightCorridor(int polygonCount)
+        {
+            var centers = new float2[polygonCount];
+            var links = new List<(int From, int To, float2 Left, float2 Right)>();
+            for (var i = 0; i < polygonCount; i++)
+            {
+                centers[i] = new float2(i, 0f);
             }
 
-            return portals;
-        }
-
-        private static NativeArray<BnPathWaypoint> Waypoints(params (float3 Position, float3 Exit, int Link)[] entries)
-        {
-            var waypoints = new NativeArray<BnPathWaypoint>(entries.Length, Allocator.TempJob);
-            for (var index = 0; index < entries.Length; index++)
+            for (var i = 0; i + 1 < polygonCount; i++)
             {
-                waypoints[index] = BnPathWaypoint.Create(entries[index].Position, entries[index].Exit, index, entries[index].Link);
+                var middle = new float2(i + 0.5f, 0f);
+                links.Add((i, i + 1, middle + new float2(0f, 0.5f), middle - new float2(0f, 0.5f)));
+                links.Add((i + 1, i, middle - new float2(0f, 0.5f), middle + new float2(0f, 0.5f)));
             }
 
-            return waypoints;
-        }
-
-        private static NativeArray<BnPathWaypoint> StraightWaypoints(int count)
-        {
-            var waypoints = new NativeArray<BnPathWaypoint>(count, Allocator.TempJob);
-            for (var index = 0; index < count; index++)
+            var corridor = new NativeArray<int>(polygonCount, Allocator.TempJob);
+            for (var i = 0; i < polygonCount; i++)
             {
-                var position = new float3(index, 0f, 0f);
-                var link = index < count - 1 ? index : -1;
-                waypoints[index] = BnPathWaypoint.Create(position, float3.zero, index, link);
+                corridor[i] = i;
             }
 
-            return waypoints;
+            return new StraightCorridorGraph
+            {
+                Graph = BuildGraph(centers, links.ToArray()),
+                Corridor = corridor,
+            };
         }
 
-        private static BlobAssetReference<BnMeshGraphBlob> BuildGraph((float2 Left, float2 Right)[] portals)
+        private static BlobAssetReference<BnMeshGraphBlob> BuildGraph(
+            float2[] centers,
+            (int From, int To, float2 Left, float2 Right)[] links)
         {
+            var count = centers.Length;
+            var ordered = new List<(int From, int To, float2 Left, float2 Right)>();
+            foreach (var link in links)
+            {
+                if (link.From >= 0 && link.From < count)
+                {
+                    ordered.Add(link);
+                }
+            }
+
+            ordered.Sort((a, b) => a.From.CompareTo(b.From));
+
             var builder = new BlobBuilder(Allocator.Temp);
             try
             {
                 ref var root = ref builder.ConstructRoot<BnMeshGraphBlob>();
-                var links = builder.Allocate(ref root.Links, portals.Length);
-                for (var index = 0; index < portals.Length; index++)
+
+                var vertices = builder.Allocate(ref root.Vertices, count);
+                var polygons = builder.Allocate(ref root.Polygons, count);
+                var neighborPolygons = builder.Allocate(ref root.NeighborPolygons, ordered.Count);
+                var blobLinks = builder.Allocate(ref root.Links, ordered.Count);
+                var linkOffsets = builder.Allocate(ref root.PolyLinkOffsets, count);
+                var linkCounts = builder.Allocate(ref root.PolyLinkCounts, count);
+
+                for (var polygon = 0; polygon < count; polygon++)
                 {
-                    links[index] = new BnLinkData
+                    vertices[polygon] = centers[polygon];
+                    polygons[polygon] = new BnPolygon
                     {
-                        PortalLeft = portals[index].Left,
-                        PortalRight = portals[index].Right,
-                        Target = index + 1,
-                        Cost = 1f,
+                        Center = centers[polygon],
+                        VertexOffset = polygon,
+                        VertexCount = 1,
+                        NeighborOffset = 0,
+                        NeighborCount = 0,
                     };
+                    linkOffsets[polygon] = 0;
+                    linkCounts[polygon] = 0;
+                }
+
+                for (var index = 0; index < ordered.Count; index++)
+                {
+                    var link = ordered[index];
+                    blobLinks[index] = new BnLinkData
+                    {
+                        PortalLeft = link.Left,
+                        PortalRight = link.Right,
+                        Target = link.To,
+                        Cost = math.distance(centers[link.From], centers[link.To]),
+                    };
+                    neighborPolygons[index] = link.To;
+
+                    if (linkCounts[link.From] == 0)
+                    {
+                        linkOffsets[link.From] = index;
+                    }
+
+                    var polygonData = polygons[link.From];
+                    if (polygonData.NeighborCount == 0)
+                    {
+                        polygonData.NeighborOffset = index;
+                    }
+
+                    polygonData.NeighborCount++;
+                    polygons[link.From] = polygonData;
+                    linkCounts[link.From]++;
                 }
 
                 return builder.CreateBlobAssetReference<BnMeshGraphBlob>(Allocator.Persistent);
@@ -668,12 +705,34 @@ namespace BurstNav.Tests
             }
         }
 
+        private static NativeArray<float2> StraightLine(int count)
+        {
+            var waypoints = new NativeArray<float2>(count, Allocator.TempJob);
+            for (var i = 0; i < count; i++)
+            {
+                waypoints[i] = new float2(i, 0f);
+            }
+
+            return waypoints;
+        }
+
+        private static BnAgentPath MakePath(int waypointCount, int pathIndex = 0) => new BnAgentPath
+        {
+            PathStartIndex = 0,
+            WaypointCount = waypointCount,
+            PathIndex = pathIndex,
+            Status = BnPathStatus.Ready,
+        };
+
+        private static string ReadSource() => File.ReadAllText(BnTestPaths.Package(SourceRelativePath));
+
         private static string ExtractMethodBody(string source, string methodName)
         {
             var declaration = new Regex(
-                @"(?:public|private|internal)\s+static\s+[^\s]+\s+" + Regex.Escape(methodName) + @"\s*\(");
+                @"(?:public|private|internal|protected)\s+(?:override\s+|static\s+|virtual\s+)*[\w<>\[\],\s\.]+\s+" +
+                Regex.Escape(methodName) + @"\s*\(");
             var match = declaration.Match(source);
-            Assert.IsTrue(match.Success, methodName + " declaration not found in BnFunnel.cs.");
+            Assert.IsTrue(match.Success, methodName + " declaration not found in " + SourceRelativePath + ".");
 
             var open = source.IndexOf('{', match.Index + match.Length);
             Assert.IsTrue(open > 0, methodName + " has no body.");
@@ -699,54 +758,8 @@ namespace BurstNav.Tests
             return string.Empty;
         }
 
-        [BurstCompile(CompileSynchronously = true)]
-        private struct BufferFunnelJob : IJob
-        {
-            public BlobAssetReference<BnMeshGraphBlob> Graph;
-            public DynamicBuffer<BnPathWaypoint> Waypoints;
-            public NativeArray<float> Result;
+        private delegate int StringPullProbeDelegate(ref BnMeshGraphBlob graph, in NativeArray<int> corridor, int polyCount, in float2 start, in float2 target, ref NativeArray<float2> output);
 
-            public void Execute()
-            {
-                ref var graph = ref Graph.Value;
-                var steering = BnAgentSteering.Idle(float3.zero, 4f, 0.2f);
-                var path = new BnAgentPath
-                {
-                    WaypointCount = Waypoints.Length,
-                    Status = BnPathStatus.Ready,
-                };
-
-                BnFunnel.Solve(ref steering, ref path, Waypoints, ref graph, 1f / 60f);
-
-                Result[0] = steering.DesiredVelocity.x;
-                Result[1] = steering.DesiredVelocity.y;
-                Result[2] = steering.WaypointIndex;
-            }
-        }
-
-        [BurstCompile(CompileSynchronously = true)]
-        private struct FunnelJob : IJob
-        {
-            public BlobAssetReference<BnMeshGraphBlob> Graph;
-            public NativeArray<BnPathWaypoint> Waypoints;
-            public NativeArray<float> Result;
-
-            public void Execute()
-            {
-                ref var graph = ref Graph.Value;
-                var steering = BnAgentSteering.Idle(float3.zero, 4f, 0.2f);
-                var path = new BnAgentPath
-                {
-                    WaypointCount = Waypoints.Length,
-                    Status = BnPathStatus.Ready,
-                };
-
-                BnFunnel.Solve(ref steering, ref path, Waypoints, ref graph, 1f / 60f);
-
-                Result[0] = steering.DesiredVelocity.x;
-                Result[1] = steering.DesiredVelocity.y;
-                Result[2] = steering.WaypointIndex;
-            }
-        }
+        private delegate void SolveProbeDelegate(ref BnAgentSteering steering, ref BnAgentPath path, in BnAgentSettings settings, in float2 agentPosition, in NativeArray<float2> waypoints, float deltaTime);
     }
 }

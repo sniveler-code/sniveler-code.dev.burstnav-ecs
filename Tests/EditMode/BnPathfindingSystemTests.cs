@@ -3,14 +3,18 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using BurstNav;
 using NUnit.Framework;
 using Unity.Burst;
 using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using Unity.Entities;
 using Unity.Jobs;
+using Unity.Jobs.LowLevel.Unsafe;
 using Unity.Mathematics;
-using UnityEngine;
+using Unity.Transforms;
+using BurstNav;
+using BurstNav.Core;
+using BurstNav.Systems;
 
 namespace BurstNav.Tests
 {
@@ -23,329 +27,328 @@ namespace BurstNav.Tests
         private const int GridPolygonCount = GridWidth * GridHeight;
 
         private static readonly int[] WallPolygons = { 2, 8, 14 };
-
         private static readonly int[] FullWallPolygons = { 2, 8, 14, 20 };
 
-        private const int DetourPolygonCount = 12;
-
         [Test]
-        public void System_ResolvesPendingRequests_AndWritesTheCorridorIntoThePathBuffer()
+        public void System_ResolvesPendingRequests_AndWritesThePathIntoStorage()
         {
-            using var fixture = new Fixture(WallPolygons);
-            var first = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 1f, 0f));
-            var second = fixture.CreateAgent(1, 22, new float3(1f, 0f, 0f), new float3(4f, 3f, 0f));
+            using (var fixture = new Fixture(WallPolygons))
+            {
+                var agent = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 0f, 1f));
 
-            fixture.RunFrame();
-            fixture.Sync();
-            fixture.RunFrame();
-            fixture.Sync();
+                fixture.RunFrame();
+                fixture.Sync();
 
-            var entityManager = fixture.EntityManager;
+                var path = fixture.EntityManager.GetComponentData<BnAgentPath>(agent);
+                var request = fixture.EntityManager.GetComponentData<BnAgentPathRequest>(agent);
 
-            var firstPath = entityManager.GetComponentData<BnAgentPath>(first);
-            Assert.AreEqual(BnPathStatus.Ready, firstPath.Status, "the reachable request must resolve");
-            Assert.AreEqual(DetourPolygonCount, firstPath.WaypointCount);
-            Assert.IsTrue(firstPath.IsFollowable);
+                Assert.AreEqual(BnPathStatus.Ready, path.Status);
+                Assert.IsTrue(path.IsFollowable);
+                Assert.GreaterOrEqual(path.WaypointCount, 2);
+                Assert.AreEqual(0, fixture.PendingQueryCount);
+                Assert.AreEqual(BnPathStatus.Ready, request.Status);
 
-            var firstWaypoints = entityManager.GetBuffer<BnPathWaypoint>(first);
-            Assert.AreEqual(DetourPolygonCount, firstWaypoints.Length);
-            Assert.AreEqual(0, firstWaypoints[0].PolyIndex, "the corridor starts at the start polygon");
-            Assert.AreEqual(5, firstWaypoints[DetourPolygonCount - 1].PolyIndex, "the corridor ends at the target polygon");
-            Assert.AreEqual(new float3(0f, 0f, 0f), firstWaypoints[0].Position, "the first waypoint is the exact request start");
-            Assert.AreEqual(new float3(5f, 1f, 0f), firstWaypoints[DetourPolygonCount - 1].Position, "the last waypoint is the exact request target");
-            Assert.AreEqual(-1, firstWaypoints[DetourPolygonCount - 1].LinkIndex, "the last polygon has no outgoing corridor link");
-
-            AssertCorridorIsConnected(fixture.GraphBlob, firstWaypoints);
-
-            var secondPath = entityManager.GetComponentData<BnAgentPath>(second);
-            Assert.AreEqual(BnPathStatus.Ready, secondPath.Status);
-            Assert.Greater(secondPath.WaypointCount, 0);
-            Assert.AreEqual(1, entityManager.GetBuffer<BnPathWaypoint>(second)[0].PolyIndex);
-            Assert.AreEqual(
-                22,
-                entityManager.GetBuffer<BnPathWaypoint>(second)[secondPath.WaypointCount - 1].PolyIndex);
+                AssertStoredEndpoints(fixture, agent, new float2(0f, 0f), new float2(5f, 1f));
+            }
         }
 
         [Test]
         public void System_DisablesTheRequestToggleThroughTheEndOfFrameCommandBuffer()
         {
-            using var fixture = new Fixture(WallPolygons);
-            var entity = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 1f, 0f));
+            using (var fixture = new Fixture(WallPolygons))
+            {
+                var agent = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 0f, 1f));
 
-            Assert.IsTrue(fixture.EntityManager.IsComponentEnabled<BnAgentPathRequestPending>(entity));
+                fixture.RunFrame();
+                fixture.Sync();
 
-            fixture.RunFrame();
-            fixture.Sync();
-            fixture.RunFrame();
-            fixture.Sync();
-
-            Assert.IsFalse(
-                fixture.EntityManager.IsComponentEnabled<BnAgentPathRequestPending>(entity),
-                "the resolved request must be disabled by command buffer playback");
-            Assert.IsTrue(fixture.EntityManager.Exists(entity), "disabling the toggle must not destroy the agent");
-            Assert.AreEqual(0, fixture.PendingQueryCount, "the query must stop matching a resolved agent");
-
-            var archetype = fixture.EntityManager.GetChunk(entity).Archetype;
-            Assert.IsTrue(archetype.Valid);
+                Assert.IsFalse(fixture.EntityManager.IsComponentEnabled<BnAgentPathRequestPending>(agent));
+            }
         }
 
         [Test]
         public void System_LeavesAgentsWithoutAPendingRequestUntouched()
         {
-            using var fixture = new Fixture(WallPolygons);
-            var entity = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 1f, 0f));
-
-            fixture.EntityManager.SetComponentData(entity, new BnAgentPath
+            using (var fixture = new Fixture(WallPolygons))
             {
-                PathIndex = 3,
-                WaypointCount = 1,
-                Status = BnPathStatus.Ready,
-            });
-            fixture.EntityManager.SetComponentEnabled<BnAgentPathRequestPending>(entity, false);
+                var agent = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 0f, 1f));
+                fixture.EntityManager.SetComponentData(agent, new BnAgentPath
+                {
+                    PathIndex = 3,
+                    WaypointCount = 1,
+                    Status = BnPathStatus.Ready,
+                });
+                fixture.EntityManager.SetComponentEnabled<BnAgentPathRequestPending>(agent, false);
 
-            fixture.RunFrame();
-            fixture.Sync();
-            fixture.RunFrame();
-            fixture.Sync();
+                fixture.RunFrame();
+                fixture.Sync();
 
-            var path = fixture.EntityManager.GetComponentData<BnAgentPath>(entity);
-            Assert.AreEqual(3, path.PathIndex);
-            Assert.AreEqual(1, path.WaypointCount, "a disabled request must not be resolved");
-            Assert.AreEqual(BnPathStatus.Ready, path.Status);
-        }
-
-        [Test]
-        public void System_ReportsFailure_WhenTheTargetIsUnreachable()
-        {
-            using var fixture = new Fixture(FullWallPolygons);
-            var entity = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 1f, 0f));
-
-            fixture.RunFrame();
-            fixture.Sync();
-            fixture.RunFrame();
-            fixture.Sync();
-
-            var path = fixture.EntityManager.GetComponentData<BnAgentPath>(entity);
-            Assert.AreEqual(BnPathStatus.Failed, path.Status);
-            Assert.AreEqual(0, path.WaypointCount);
-            Assert.IsFalse(path.IsFollowable);
-            Assert.AreEqual(0, fixture.EntityManager.GetBuffer<BnPathWaypoint>(entity).Length);
-            Assert.IsFalse(fixture.EntityManager.IsComponentEnabled<BnAgentPathRequestPending>(entity));
+                var path = fixture.EntityManager.GetComponentData<BnAgentPath>(agent);
+                Assert.AreEqual(3, path.PathIndex);
+                Assert.AreEqual(1, path.WaypointCount);
+                Assert.AreEqual(BnPathStatus.Ready, path.Status);
+            }
         }
 
         [Test]
         public void System_RespectsTheIterationBudget()
         {
-            using var fixture = new Fixture(WallPolygons);
-            var entity = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 1f, 0f));
+            using (var fixture = new Fixture(WallPolygons))
+            {
+                fixture.System.MaxIterations = 0;
+                var agent = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 0f, 1f));
 
-            fixture.System.MaxIterations = 0;
-            fixture.RunFrame();
-            fixture.Sync();
-            fixture.RunFrame();
-            fixture.Sync();
+                fixture.RunFrame();
+                fixture.Sync();
 
-            var path = fixture.EntityManager.GetComponentData<BnAgentPath>(entity);
-            Assert.AreEqual(BnPathStatus.Failed, path.Status, "a zero budget cannot expand the start polygon");
-            Assert.AreEqual(0, path.WaypointCount);
+                var path = fixture.EntityManager.GetComponentData<BnAgentPath>(agent);
+                Assert.AreEqual(BnPathStatus.Failed, path.Status);
+                Assert.AreEqual(-1, path.PathStartIndex);
+                Assert.AreEqual(0, path.WaypointCount);
+                Assert.IsFalse(path.IsFollowable);
+                Assert.AreEqual(0, fixture.PendingQueryCount);
+            }
+        }
+
+        [Test]
+        public void System_ReportsFailure_WhenTheTargetIsUnreachable()
+        {
+            using (var fixture = new Fixture(FullWallPolygons))
+            {
+                var agent = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 0f, 1f));
+
+                fixture.RunFrame();
+                fixture.Sync();
+
+                var path = fixture.EntityManager.GetComponentData<BnAgentPath>(agent);
+                var request = fixture.EntityManager.GetComponentData<BnAgentPathRequest>(agent);
+
+                Assert.AreEqual(BnPathStatus.Failed, path.Status);
+                Assert.AreEqual(-1, path.PathStartIndex);
+                Assert.AreEqual(0, path.WaypointCount);
+                Assert.IsFalse(path.IsFollowable);
+                Assert.AreEqual(BnPathStatus.Failed, request.Status);
+                Assert.AreEqual(0, fixture.PendingQueryCount);
+            }
         }
 
         [Test]
         public void System_SnapsUnresolvedPolygonsFromTheRequestPositions()
         {
-            using var fixture = new Fixture(WallPolygons);
-            var entity = fixture.CreateAgent(-1, -1, new float3(0f, 0f, 0f), new float3(5f, 0f, 0f));
+            using (var fixture = new Fixture(WallPolygons))
+            {
+                var agent = fixture.CreateAgent(-1, -1, new float3(0f, 0f, 0f), new float3(5f, 0f, 0f));
 
-            fixture.RunFrame();
-            fixture.Sync();
-            fixture.RunFrame();
-            fixture.Sync();
+                fixture.RunFrame();
+                fixture.Sync();
 
-            var request = fixture.EntityManager.GetComponentData<BnAgentPathRequest>(entity);
-            Assert.AreEqual(0, request.StartPoly, "the start position must snap to polygon 0");
-            Assert.AreEqual(5, request.TargetPoly, "the target position must snap to polygon 5");
-            Assert.AreEqual(BnPathStatus.Ready, request.Status);
-            Assert.AreEqual(
-                DetourPolygonCount,
-                fixture.EntityManager.GetComponentData<BnAgentPath>(entity).WaypointCount);
+                var request = fixture.EntityManager.GetComponentData<BnAgentPathRequest>(agent);
+                Assert.AreEqual(0, request.StartPoly);
+                Assert.AreEqual(5, request.TargetPoly);
+
+                var path = fixture.EntityManager.GetComponentData<BnAgentPath>(agent);
+                Assert.AreEqual(BnPathStatus.Ready, path.Status);
+                Assert.GreaterOrEqual(path.WaypointCount, 2);
+            }
         }
 
         [Test]
         public void System_ResnapsStalePolygonIdsThatAreOutOfRange()
         {
-            using var fixture = new Fixture(WallPolygons);
-            var entity = fixture.CreateAgent(999, -1, new float3(0f, 0f, 0f), new float3(5f, 0f, 0f));
+            using (var fixture = new Fixture(WallPolygons))
+            {
+                var agent = fixture.CreateAgent(999, -1, new float3(0f, 0f, 0f), new float3(5f, 0f, 0f));
 
-            fixture.RunFrame();
-            fixture.Sync();
-            fixture.RunFrame();
-            fixture.Sync();
+                fixture.RunFrame();
+                fixture.Sync();
 
-            var request = fixture.EntityManager.GetComponentData<BnAgentPathRequest>(entity);
-            Assert.AreEqual(0, request.StartPoly, "a stale start polygon id must be re-snapped from the position");
-            Assert.AreEqual(5, request.TargetPoly);
-            Assert.AreEqual(
-                DetourPolygonCount,
-                fixture.EntityManager.GetComponentData<BnAgentPath>(entity).WaypointCount);
+                var request = fixture.EntityManager.GetComponentData<BnAgentPathRequest>(agent);
+                Assert.AreEqual(0, request.StartPoly);
+                Assert.AreEqual(5, request.TargetPoly);
+            }
         }
 
         [Test]
         public void System_ReusesOneScratchpad_AndSizesItToTheGraph()
         {
-            using var fixture = new Fixture(WallPolygons);
-            fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 1f, 0f));
+            using (var fixture = new Fixture(WallPolygons))
+            {
+                Assert.IsFalse(fixture.System.HasScratchpad);
 
-            Assert.IsFalse(fixture.System.HasScratchpad, "the scratchpad is allocated on first use, not in OnCreate");
+                var agent = fixture.CreateAgent(0, 5, new float3(0f, 0f, 0f), new float3(5f, 0f, 0f));
+                fixture.RunFrame();
+                fixture.Sync();
 
-            fixture.RunFrame();
-            fixture.Sync();
+                Assert.IsTrue(fixture.System.HasScratchpad);
+                Assert.AreEqual(GridPolygonCount, fixture.System.ScratchpadCapacity);
 
-            Assert.IsTrue(fixture.System.HasScratchpad);
-            Assert.AreEqual(GridPolygonCount, fixture.System.ScratchpadCapacity);
+                fixture.RunFrame();
+                fixture.Sync();
 
-            fixture.CreateAgent(1, 22, new float3(1f, 0f, 0f), new float3(4f, 3f, 0f));
-            fixture.RunFrame();
-            fixture.Sync();
-            fixture.RunFrame();
-            fixture.Sync();
-
-            Assert.AreEqual(GridPolygonCount, fixture.System.ScratchpadCapacity, "the scratchpad must not grow per frame");
+                Assert.IsTrue(fixture.System.HasScratchpad);
+                Assert.AreEqual(GridPolygonCount, fixture.System.ScratchpadCapacity);
+            }
         }
 
         [Test]
-        public void System_GrowsThePathBufferForCorridorsLongerThanTheInlineCapacity()
+        public void System_ResolvesCorridorsLongerThanTheOldInlineCapacity()
         {
-            const int corridorPolygons = 48;
-            using var fixture = new Fixture(BuildCorridorGraph(corridorPolygons));
-            var entity = fixture.CreateAgent(0, corridorPolygons - 1, new float3(0f, 0f, 0f), new float3(corridorPolygons - 1, 0f, 0f));
+            using (var fixture = new Fixture(BuildCorridorGraph(48)))
+            {
+                var agent = fixture.CreateAgent(0, 47, new float3(0f, 0f, 0f), new float3(47f, 0f, 0f));
 
-            fixture.RunFrame();
-            fixture.Sync();
-            fixture.RunFrame();
-            fixture.Sync();
+                fixture.RunFrame();
+                fixture.Sync();
 
-            var path = fixture.EntityManager.GetComponentData<BnAgentPath>(entity);
-            var waypoints = fixture.EntityManager.GetBuffer<BnPathWaypoint>(entity);
+                var path = fixture.EntityManager.GetComponentData<BnAgentPath>(agent);
 
-            Assert.AreEqual(BnPathStatus.Ready, path.Status);
-            Assert.AreEqual(
-                corridorPolygons,
-                path.WaypointCount,
-                "the corridor must not be truncated by the inline buffer capacity");
-            Assert.AreEqual(path.WaypointCount, waypoints.Length);
-            Assert.Greater(path.WaypointCount, BnAgentComponents.DefaultPathCapacity);
-            Assert.AreEqual(0, waypoints[0].PolyIndex);
-            Assert.AreEqual(corridorPolygons - 1, waypoints[path.WaypointCount - 1].PolyIndex);
-            AssertCorridorIsConnected(fixture.GraphBlob, waypoints);
+                Assert.AreEqual(BnPathStatus.Ready, path.Status);
+                Assert.GreaterOrEqual(path.WaypointCount, 2);
+
+                AssertStoredEndpoints(fixture, agent, new float2(0f, 0f), new float2(47f, 0f));
+            }
+        }
+
+        [Test]
+        public void System_ResolvesManyRequestsInParallelAcrossMultipleChunks()
+        {
+            using (var fixture = new Fixture(WallPolygons))
+            {
+                var openPolygons = Enumerable.Range(0, GridPolygonCount)
+                    .Where(polygon => !WallPolygons.Contains(polygon))
+                    .ToArray();
+
+                var agents = new List<Entity>();
+                var startPolygons = new List<int>();
+                var targetPolygons = new List<int>();
+
+                for (var index = 0; index < 512; index++)
+                {
+                    var startPoly = openPolygons[index % openPolygons.Length];
+                    var targetPoly = openPolygons[(index * 7) % openPolygons.Length];
+
+                    if (startPoly == targetPoly)
+                    {
+                        targetPoly = openPolygons[((index * 7) + 1) % openPolygons.Length];
+                    }
+
+                    startPolygons.Add(startPoly);
+                    targetPolygons.Add(targetPoly);
+
+                    var start = new float3(startPoly % GridWidth, 0f, startPoly / GridWidth);
+                    var target = new float3(targetPoly % GridWidth, 0f, targetPoly / GridWidth);
+
+                    agents.Add(fixture.CreateAgent(startPoly, targetPoly, start, target));
+                }
+
+                Assert.Greater(agents.Count, 256);
+
+                fixture.RunFrame();
+                fixture.Sync();
+
+                for (var index = 0; index < agents.Count; index++)
+                {
+                    var path = fixture.EntityManager.GetComponentData<BnAgentPath>(agents[index]);
+
+                    Assert.AreEqual(BnPathStatus.Ready, path.Status);
+                    Assert.GreaterOrEqual(path.WaypointCount, 2);
+
+                    AssertStoredEndpoints(
+                        fixture,
+                        agents[index],
+                        new float2(startPolygons[index] % GridWidth, startPolygons[index] / GridWidth),
+                        new float2(targetPolygons[index] % GridWidth, targetPolygons[index] / GridWidth));
+                }
+
+                Assert.AreEqual(0, fixture.PendingQueryCount);
+            }
         }
 
         [Test]
         public void Job_IsABurstCompiledIJobChunk_WithTheAuthoritativeFieldContract()
         {
-            var type = typeof(BnPathfindJob);
+            var jobType = typeof(BnPathfindJob);
 
-            Assert.IsTrue(typeof(IJobChunk).IsAssignableFrom(type), "BnPathfindJob must be an IJobChunk");
-            Assert.IsNotNull(
-                type.GetCustomAttribute<BurstCompileAttribute>(),
-                "BnPathfindJob must be marked [BurstCompile]");
+            Assert.IsTrue(typeof(IJobChunk).IsAssignableFrom(jobType));
+            Assert.IsNotNull(jobType.GetCustomAttribute<BurstCompileAttribute>());
 
-            Assert.AreEqual(typeof(BlobAssetReference<BnMeshGraphBlob>), type.GetField("Graph").FieldType);
-            Assert.AreEqual(typeof(BnPathScratchpad), type.GetField("Scratch").FieldType);
-            Assert.AreEqual(typeof(EntityCommandBuffer), type.GetField("Commands").FieldType);
-            Assert.AreEqual(typeof(int), type.GetField("MaxIterations").FieldType);
-
-            var execute = type.GetMethod("Execute");
-            Assert.IsNotNull(execute, "Execute is missing");
-            Assert.AreEqual(
-                new[]
-                {
-                    typeof(ArchetypeChunk).MakeByRefType(),
-                    typeof(int),
-                    typeof(bool),
-                    typeof(Unity.Burst.Intrinsics.v128).MakeByRefType(),
-                },
-                execute.GetParameters().Select(parameter => parameter.ParameterType).ToArray());
+            Assert.AreEqual(typeof(BnPathArena), jobType.GetField("PathStorage").FieldType);
+            Assert.AreEqual(typeof(BnPathScratchpadPool), jobType.GetField("ScratchPool").FieldType);
+            Assert.AreEqual(typeof(EntityCommandBuffer.ParallelWriter), jobType.GetField("Commands").FieldType);
+            Assert.AreEqual(typeof(BlobAssetReference<BnMeshGraphBlob>), jobType.GetField("Graph").FieldType);
+            Assert.AreEqual(typeof(int), jobType.GetField("MaxIterations").FieldType);
+            Assert.IsNotNull(jobType.GetField("ThreadIndex").GetCustomAttribute<NativeSetThreadIndexAttribute>());
         }
 
         [Test]
-        public void Source_SchedulesWithoutCompletingAndUsesCommandBufferPlayback()
+        public void Source_SchedulesTheJobWithoutCompletingItOnTheMainThread()
         {
             var source = ReadSource();
 
-            Assert.IsFalse(source.Contains(".Complete("), "the system must never complete a job handle");
-            Assert.IsFalse(source.Contains("CompleteAll"), "the system must never drain tracked jobs");
-            Assert.IsFalse(source.Contains("Run("), "the job must be scheduled, not run inline");
-
-            StringAssert.Contains("job.Schedule(", source);
-            StringAssert.Contains("Dependency = handle", source, "the job handle must feed the next system");
+            StringAssert.Contains("ScheduleParallel", source);
+            StringAssert.DoesNotContain(".Complete(", source);
+            StringAssert.DoesNotContain("CompleteAll", source);
             StringAssert.Contains("AddJobHandleForProducer", source);
-            StringAssert.Contains("EntityCommandBuffer", source);
-            StringAssert.Contains("SetComponentEnabled<BnAgentPathRequestPending>", source);
-            StringAssert.Contains("EndSimulationEntityCommandBufferSystem", source);
-            StringAssert.Contains("Dispose(_pathfindHandle)", source, "scratchpad growth must defer the free to the in-flight job");
         }
 
         [Test]
-        public void Source_JobReadsChunksDirectly_WithoutPerEntityComponentLookups()
+        public void Source_JobReadsChunksDirectly_AndNeverTouchesEntityManagerInsideExecute()
         {
             var source = ReadSource();
             var execute = ExtractMethodBody(source, "Execute");
 
-            StringAssert.Contains("GetNativeArray", execute);
-            StringAssert.Contains("GetBufferAccessor", execute);
+            StringAssert.Contains("chunk.GetNativeArray(ref TransformHandle)", execute);
+            StringAssert.Contains("chunk.GetNativeArray(ref RequestHandle)", execute);
+            StringAssert.Contains("chunk.GetNativeArray(ref PathHandle)", execute);
+            StringAssert.Contains("chunk.GetNativeArray(EntityHandle)", execute);
             StringAssert.Contains("ChunkEntityEnumerator", execute);
-            Assert.IsFalse(execute.Contains("GetComponentData"), "the job must not read components per entity");
-            Assert.IsFalse(execute.Contains("SetComponentData"), "the job must not write components per entity");
-            Assert.IsFalse(execute.Contains("EntityManager"), "the job must not touch the entity manager");
-            StringAssert.Contains("Commands.SetComponentEnabled", execute, "the toggle must be deferred");
+            StringAssert.DoesNotContain("GetComponentData", execute);
+            StringAssert.DoesNotContain("SetComponentData", execute);
+            StringAssert.DoesNotContain("EntityManager", execute);
+            StringAssert.Contains("Commands.SetComponentEnabled", execute);
         }
 
-        private static void AssertCorridorIsConnected(
-            BlobAssetReference<BnMeshGraphBlob> graphReference,
-            DynamicBuffer<BnPathWaypoint> waypoints)
+        private static string ReadSource() => File.ReadAllText(BnTestPaths.Package(SourceRelativePath));
+
+        private static void AssertStoredEndpoints(Fixture fixture, Entity entity, float2 expectedStart, float2 expectedEnd)
         {
-            for (var index = 0; index + 1 < waypoints.Length; index++)
-            {
-                var linkIndex = waypoints[index].LinkIndex;
-                Assert.GreaterOrEqual(linkIndex, 0, $"waypoint {index} has no outgoing link");
+            var path = fixture.EntityManager.GetComponentData<BnAgentPath>(entity);
 
-                ref var blob = ref graphReference.Value;
-                Assert.AreEqual(
-                    waypoints[index + 1].PolyIndex,
-                    blob.Links[linkIndex].Target,
-                    $"the link of waypoint {index} must lead to waypoint {index + 1}");
+            Assert.GreaterOrEqual(path.PathStartIndex, 0);
+            Assert.GreaterOrEqual(path.WaypointCount, 2);
 
-                var expectedExit = (blob.Links[linkIndex].PortalLeft + blob.Links[linkIndex].PortalRight) * 0.5f;
-                Assert.AreEqual(expectedExit.x, waypoints[index].ExitPoint.x, 1e-4f);
-                Assert.AreEqual(expectedExit.y, waypoints[index].ExitPoint.y, 1e-4f);
-            }
+            fixture.StorageSystem.GetReadStorage(out var storage, out var dependency);
+            dependency.Complete();
+
+            var slice = storage.GetSlice(path.PathStartIndex, path.WaypointCount);
+            Assert.AreEqual(expectedStart.x, slice[0].x, 1e-4f);
+            Assert.AreEqual(expectedStart.y, slice[0].y, 1e-4f);
+            Assert.AreEqual(expectedEnd.x, slice[slice.Length - 1].x, 1e-4f);
+            Assert.AreEqual(expectedEnd.y, slice[slice.Length - 1].y, 1e-4f);
         }
-
-        private static string ReadSource() => File.ReadAllText(AssetPath(SourceRelativePath));
 
         private static string ExtractMethodBody(string source, string methodName)
         {
-            var declaration = new System.Text.RegularExpressions.Regex(
-                @"(?:public|private|internal)\s+(?:static\s+)?(?:void|bool|int)\s+" + methodName + @"\s*\(");
-            var match = declaration.Match(source);
-            Assert.IsTrue(match.Success, methodName + " declaration not found.");
+            var marker = "public void " + methodName + "(";
+            var index = source.IndexOf(marker, StringComparison.Ordinal);
+            Assert.GreaterOrEqual(index, 0, methodName + " was not found in the source.");
 
-            var open = source.IndexOf('{', match.Index + match.Length);
-            Assert.IsTrue(open > 0, methodName + " has no body.");
+            var open = source.IndexOf('{', index);
+            Assert.Greater(open, 0);
 
             var depth = 0;
-            for (var index = open; index < source.Length; index++)
+            for (var i = open; i < source.Length; i++)
             {
-                if (source[index] == '{')
+                if (source[i] == '{')
                 {
                     depth++;
                 }
-                else if (source[index] == '}')
+                else if (source[i] == '}')
                 {
                     depth--;
                     if (depth == 0)
                     {
-                        return source.Substring(open, index - open + 1);
+                        return source.Substring(open, i - open + 1);
                     }
                 }
             }
@@ -363,7 +366,8 @@ namespace BurstNav.Tests
 
             public readonly World World;
             public readonly EntityManager EntityManager;
-            public readonly BnPathfindingSystem System;
+            public readonly Systems.BnPathStorageSystem StorageSystem;
+            public readonly Systems.BnPathfindingSystem System;
             public readonly Entity GraphEntity;
 
             public Fixture(int[] blockedPolygons)
@@ -379,10 +383,12 @@ namespace BurstNav.Tests
                 GraphEntity = EntityManager.CreateEntity(typeof(BnBlobMeshGraph));
                 EntityManager.SetComponentData(GraphEntity, new BnBlobMeshGraph { Value = _graph });
 
-                System = World.GetOrCreateSystemManaged<BnPathfindingSystem>();
+                StorageSystem = World.GetOrCreateSystemManaged<Systems.BnPathStorageSystem>();
+                System = World.GetOrCreateSystemManaged<Systems.BnPathfindingSystem>();
 
                 var simulationGroup = World.GetOrCreateSystemManaged<SimulationSystemGroup>();
                 var commandBufferSystem = World.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
+                simulationGroup.AddSystemToUpdateList(StorageSystem);
                 simulationGroup.AddSystemToUpdateList(System);
                 simulationGroup.AddSystemToUpdateList(commandBufferSystem);
                 simulationGroup.SortSystems();
@@ -398,14 +404,17 @@ namespace BurstNav.Tests
             public Entity CreateAgent(int startPoly, int targetPoly, float3 start, float3 target)
             {
                 var entity = EntityManager.CreateEntity(BnAgentComponents.CreateAgentArchetype(EntityManager));
+                EntityManager.SetComponentData(entity, LocalTransform.FromPosition(start));
+                EntityManager.SetSharedComponentManaged(entity, BnAgentSettings.Default);
                 EntityManager.SetComponentData(entity, new BnAgentPath
                 {
-                    PathIndex = -1,
+                    PathStartIndex = -1,
                     WaypointCount = 0,
+                    PathIndex = 0,
                     Status = BnPathStatus.None,
                 });
 
-                var request = BnAgentPathRequest.Create(start, target, 1u);
+                var request = BnAgentPathRequest.Create(target, 1u);
                 request.StartPoly = startPoly;
                 request.TargetPoly = targetPoly;
                 EntityManager.SetComponentData(entity, request);

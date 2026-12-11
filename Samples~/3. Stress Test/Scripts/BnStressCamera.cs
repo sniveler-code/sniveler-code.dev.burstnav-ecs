@@ -34,8 +34,8 @@ namespace BurstNav.Samples.StressTest
 
             _camera.orthographic = true;
             _camera.orthographicSize = Mathf.Max(height * 0.5f + Margin, (width * 0.5f + Margin) / aspect);
-            transform.position = new Vector3(Origin.x + width * 0.5f, Origin.y + height * 0.5f, -10f);
-            transform.rotation = Quaternion.identity;
+            transform.position = new Vector3(Origin.x + width * 0.5f, 10f, Origin.y + height * 0.5f);
+            transform.rotation = Quaternion.Euler(90f, 0f, 0f);
         }
     }
 }

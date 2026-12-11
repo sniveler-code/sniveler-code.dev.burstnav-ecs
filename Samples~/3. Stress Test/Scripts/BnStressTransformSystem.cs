@@ -10,7 +10,13 @@ namespace BurstNav.Samples.StressTest
     {
         public void Execute(ref LocalTransform transform, in BnAgentSteering steering)
         {
-            transform.Position = steering.Position;
+            if (math.lengthsq(steering.Velocity) > 1e-4f)
+            {
+                var yaw = quaternion.LookRotationSafe(
+                    new float3(steering.Velocity.x, 0f, steering.Velocity.y),
+                    math.up());
+                transform.Rotation = math.mul(yaw, quaternion.RotateX(math.PI * 0.5f));
+            }
         }
     }
 

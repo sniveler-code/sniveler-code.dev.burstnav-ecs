@@ -5,62 +5,39 @@ using Unity.Collections;
 using Unity.Jobs;
 using Unity.Mathematics;
 
-namespace BurstNav
+namespace BurstNav.Core
 {
     public enum BnPathSearchStatus : byte
     {
         None = 0,
-
         Found = 1,
-
         Unreachable = 2,
-
         BudgetExhausted = 3,
-
         InvalidInput = 4,
-
         CapacityExceeded = 5,
     }
 
     public struct BnPathScratchpad : IDisposable
     {
         public NativeArray<float> GScore;
-
         public NativeArray<int> CameFrom;
-
         public NativeArray<int> HeapPolygons;
-
         public NativeArray<float> HeapKeys;
-
         public NativeArray<int> HeapSlots;
-
         public NativeArray<byte> Closed;
-
         public NativeArray<int> Path;
-
         public NativeArray<uint> VisitStamp;
-
+        public NativeArray<float2> SmoothedPath;
         public int Capacity;
-
         public int HeapCount;
-
         public int PathCount;
-
         public int Iterations;
-
         public uint SearchId;
-
         public float PathCost;
-
         public float HeuristicScale;
-
         public BnPathSearchStatus Status;
 
         public const float DefaultHeuristicScale = 1f;
-
-        public bool IsCreated => GScore.IsCreated;
-
-        public int PathLength => PathCount;
 
         public static BnPathScratchpad Create(int polygonCapacity, Allocator allocator)
         {
@@ -71,13 +48,10 @@ namespace BurstNav
 
         public void EnsureCapacity(int polygonCount, Allocator allocator)
         {
-            var required = math.max(polygonCount, 1);
-            if (GScore.IsCreated && Capacity >= required)
-            {
-                return;
-            }
+            int required = math.max(polygonCount, 1);
+            if (GScore.IsCreated && Capacity >= required) return;
 
-            var heuristicScale = GScore.IsCreated ? HeuristicScale : DefaultHeuristicScale;
+            float heuristicScale = GScore.IsCreated ? HeuristicScale : DefaultHeuristicScale;
             Dispose();
             Allocate(required, allocator);
             HeuristicScale = heuristicScale;
@@ -87,8 +61,8 @@ namespace BurstNav
 
         public int CopyPathTo(NativeArray<int> destination)
         {
-            var count = math.min(PathCount, destination.Length);
-            for (var index = 0; index < count; index++)
+            int count = math.min(PathCount, destination.Length);
+            for (int index = 0; index < count; index++)
             {
                 destination[index] = Path[index];
             }
@@ -96,98 +70,17 @@ namespace BurstNav
             return count;
         }
 
-        public void Dispose(JobHandle handle)
-        {
-            if (GScore.IsCreated)
-            {
-                GScore.Dispose(handle);
-            }
-
-            if (CameFrom.IsCreated)
-            {
-                CameFrom.Dispose(handle);
-            }
-
-            if (HeapPolygons.IsCreated)
-            {
-                HeapPolygons.Dispose(handle);
-            }
-
-            if (HeapKeys.IsCreated)
-            {
-                HeapKeys.Dispose(handle);
-            }
-
-            if (HeapSlots.IsCreated)
-            {
-                HeapSlots.Dispose(handle);
-            }
-
-            if (Closed.IsCreated)
-            {
-                Closed.Dispose(handle);
-            }
-
-            if (Path.IsCreated)
-            {
-                Path.Dispose(handle);
-            }
-
-            if (VisitStamp.IsCreated)
-            {
-                VisitStamp.Dispose(handle);
-            }
-
-            Capacity = 0;
-            HeapCount = 0;
-            PathCount = 0;
-            Iterations = 0;
-            SearchId = 0;
-            PathCost = 0f;
-            Status = BnPathSearchStatus.None;
-        }
-
         public void Dispose()
         {
-            if (GScore.IsCreated)
-            {
-                GScore.Dispose();
-            }
-
-            if (CameFrom.IsCreated)
-            {
-                CameFrom.Dispose();
-            }
-
-            if (HeapPolygons.IsCreated)
-            {
-                HeapPolygons.Dispose();
-            }
-
-            if (HeapKeys.IsCreated)
-            {
-                HeapKeys.Dispose();
-            }
-
-            if (HeapSlots.IsCreated)
-            {
-                HeapSlots.Dispose();
-            }
-
-            if (Closed.IsCreated)
-            {
-                Closed.Dispose();
-            }
-
-            if (Path.IsCreated)
-            {
-                Path.Dispose();
-            }
-
-            if (VisitStamp.IsCreated)
-            {
-                VisitStamp.Dispose();
-            }
+            if (GScore.IsCreated) GScore.Dispose();
+            if (CameFrom.IsCreated) CameFrom.Dispose();
+            if (HeapPolygons.IsCreated) HeapPolygons.Dispose();
+            if (HeapKeys.IsCreated) HeapKeys.Dispose();
+            if (HeapSlots.IsCreated) HeapSlots.Dispose();
+            if (Closed.IsCreated) Closed.Dispose();
+            if (Path.IsCreated) Path.Dispose();
+            if (VisitStamp.IsCreated) VisitStamp.Dispose();
+            if (SmoothedPath.IsCreated) SmoothedPath.Dispose();
 
             Capacity = 0;
             HeapCount = 0;
@@ -207,7 +100,8 @@ namespace BurstNav
             HeapSlots = new NativeArray<int>(capacity, allocator, NativeArrayOptions.UninitializedMemory);
             Closed = new NativeArray<byte>(capacity, allocator, NativeArrayOptions.UninitializedMemory);
             Path = new NativeArray<int>(capacity, allocator, NativeArrayOptions.UninitializedMemory);
-            VisitStamp = new NativeArray<uint>(capacity + 1, allocator, NativeArrayOptions.ClearMemory);
+            VisitStamp = new NativeArray<uint>(capacity + 1, allocator);
+            SmoothedPath = new NativeArray<float2>(capacity + 2, allocator, NativeArrayOptions.UninitializedMemory);
 
             Capacity = capacity;
             HeapCount = 0;
@@ -220,21 +114,123 @@ namespace BurstNav
         }
     }
 
+    public struct BnPathScratchpadPool : IDisposable
+    {
+        [NativeDisableParallelForRestriction] public NativeArray<float> GScore;
+        [NativeDisableParallelForRestriction] public NativeArray<int> CameFrom;
+        [NativeDisableParallelForRestriction] public NativeArray<int> HeapPolygons;
+        [NativeDisableParallelForRestriction] public NativeArray<float> HeapKeys;
+        [NativeDisableParallelForRestriction] public NativeArray<int> HeapSlots;
+        [NativeDisableParallelForRestriction] public NativeArray<byte> Closed;
+        [NativeDisableParallelForRestriction] public NativeArray<int> Path;
+        [NativeDisableParallelForRestriction] public NativeArray<uint> VisitStamp;
+        [NativeDisableParallelForRestriction] public NativeArray<float2> SmoothedPath;
+
+        public int Capacity;
+        public int ThreadCount;
+
+        public bool IsCreated => GScore.IsCreated;
+
+        public static BnPathScratchpadPool Create(int polygonCapacity, int threadCount, Allocator allocator)
+        {
+            var pool = default(BnPathScratchpadPool);
+            pool.Allocate(math.max(polygonCapacity, 1), math.max(threadCount, 1), allocator);
+            return pool;
+        }
+
+        public BnPathScratchpad GetThreadScratchpad(int threadIndex)
+        {
+            int slot = math.clamp(threadIndex, 0, ThreadCount - 1);
+            int offset = slot * Capacity;
+            int plusOneOffset = slot * (Capacity + 1);
+            int plusTwoOffset = slot * (Capacity + 2);
+
+            var scratch = default(BnPathScratchpad);
+            scratch.GScore = GScore.GetSubArray(offset, Capacity);
+            scratch.CameFrom = CameFrom.GetSubArray(offset, Capacity);
+            scratch.HeapPolygons = HeapPolygons.GetSubArray(plusOneOffset, Capacity + 1);
+            scratch.HeapKeys = HeapKeys.GetSubArray(plusOneOffset, Capacity + 1);
+            scratch.HeapSlots = HeapSlots.GetSubArray(offset, Capacity);
+            scratch.Closed = Closed.GetSubArray(offset, Capacity);
+            scratch.Path = Path.GetSubArray(offset, Capacity);
+            scratch.VisitStamp = VisitStamp.GetSubArray(plusOneOffset, Capacity + 1);
+            scratch.SmoothedPath = SmoothedPath.GetSubArray(plusTwoOffset, Capacity + 2);
+            scratch.Capacity = Capacity;
+            scratch.HeapCount = 0;
+            scratch.PathCount = 0;
+            scratch.Iterations = 0;
+            scratch.SearchId = 0;
+            scratch.PathCost = 0f;
+            scratch.HeuristicScale = BnPathScratchpad.DefaultHeuristicScale;
+            scratch.Status = BnPathSearchStatus.None;
+            return scratch;
+        }
+
+        public void Dispose(JobHandle handle)
+        {
+            if (GScore.IsCreated) GScore.Dispose(handle);
+            if (CameFrom.IsCreated) CameFrom.Dispose(handle);
+            if (HeapPolygons.IsCreated) HeapPolygons.Dispose(handle);
+            if (HeapKeys.IsCreated) HeapKeys.Dispose(handle);
+            if (HeapSlots.IsCreated) HeapSlots.Dispose(handle);
+            if (Closed.IsCreated) Closed.Dispose(handle);
+            if (Path.IsCreated) Path.Dispose(handle);
+            if (VisitStamp.IsCreated) VisitStamp.Dispose(handle);
+            if (SmoothedPath.IsCreated) SmoothedPath.Dispose(handle);
+
+            Capacity = 0;
+            ThreadCount = 0;
+        }
+
+        public void Dispose()
+        {
+            if (GScore.IsCreated) GScore.Dispose();
+            if (CameFrom.IsCreated) CameFrom.Dispose();
+            if (HeapPolygons.IsCreated) HeapPolygons.Dispose();
+            if (HeapKeys.IsCreated) HeapKeys.Dispose();
+            if (HeapSlots.IsCreated) HeapSlots.Dispose();
+            if (Closed.IsCreated) Closed.Dispose();
+            if (Path.IsCreated) Path.Dispose();
+            if (VisitStamp.IsCreated) VisitStamp.Dispose();
+            if (SmoothedPath.IsCreated) SmoothedPath.Dispose();
+
+            Capacity = 0;
+            ThreadCount = 0;
+        }
+
+        private void Allocate(int polygonCapacity, int threadCount, Allocator allocator)
+        {
+            int flatCapacity = threadCount * polygonCapacity;
+            int plusOneCapacity = threadCount * (polygonCapacity + 1);
+
+            GScore = new NativeArray<float>(flatCapacity, allocator, NativeArrayOptions.UninitializedMemory);
+            CameFrom = new NativeArray<int>(flatCapacity, allocator, NativeArrayOptions.UninitializedMemory);
+            HeapPolygons = new NativeArray<int>(plusOneCapacity, allocator, NativeArrayOptions.UninitializedMemory);
+            HeapKeys = new NativeArray<float>(plusOneCapacity, allocator, NativeArrayOptions.UninitializedMemory);
+            HeapSlots = new NativeArray<int>(flatCapacity, allocator, NativeArrayOptions.UninitializedMemory);
+            Closed = new NativeArray<byte>(flatCapacity, allocator, NativeArrayOptions.UninitializedMemory);
+            Path = new NativeArray<int>(flatCapacity, allocator, NativeArrayOptions.UninitializedMemory);
+            VisitStamp = new NativeArray<uint>(plusOneCapacity, allocator);
+            SmoothedPath = new NativeArray<float2>(threadCount * (polygonCapacity + 2), allocator,
+                NativeArrayOptions.UninitializedMemory);
+
+            Capacity = polygonCapacity;
+            ThreadCount = threadCount;
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     public struct BnLinkFilter
     {
         public ushort BlockedTagMask;
-
         public ushort IgnoreTagged;
-
         public ushort AllowBlockedTags;
-
         public static BnLinkFilter PassThrough => default;
 
         public bool Allows(ushort tagBits)
         {
-            var tagged = tagBits != 0;
-            var blocked = (tagBits & BlockedTagMask) != 0;
+            bool tagged = tagBits != 0;
+            bool blocked = (tagBits & BlockedTagMask) != 0;
             return (!tagged | (IgnoreTagged == 0)) & (!blocked | (AllowBlockedTags != 0));
         }
     }
@@ -256,7 +252,7 @@ namespace BurstNav
                 targetPoly,
                 ref scratch,
                 BnLinkFilter.PassThrough,
-                default(NativeArray<ushort>),
+                default,
                 maxIterations);
         }
 
@@ -275,7 +271,7 @@ namespace BurstNav
                 targetPoly,
                 ref scratch,
                 filter,
-                default(NativeArray<ushort>),
+                default,
                 maxIterations);
         }
 
@@ -302,8 +298,8 @@ namespace BurstNav
             NativeArray<ushort> linkTagMasks,
             int maxIterations)
         {
-            var polygonCount = graph.PolygonCount;
-            var nodesInRange =
+            int polygonCount = graph.PolygonCount;
+            bool nodesInRange =
                 (startPoly >= 0) & (startPoly < polygonCount) &
                 (targetPoly >= 0) & (targetPoly < polygonCount);
 
@@ -344,11 +340,11 @@ namespace BurstNav
             scratch.HeapSlots[startPoly] = 0;
             scratch.HeapCount = 1;
 
-            var found = false;
-            var drained = false;
-            var iterations = 0;
+            bool found = false;
+            bool drained = false;
+            int iterations = 0;
 
-            for (var iteration = 0; iteration < maxIterations; iteration++)
+            for (int iteration = 0; iteration < maxIterations; iteration++)
             {
                 if (scratch.HeapCount <= 0)
                 {
@@ -356,7 +352,7 @@ namespace BurstNav
                     break;
                 }
 
-                var current = PopMin(ref scratch);
+                int current = PopMin(ref scratch);
                 iterations = iteration + 1;
                 scratch.Closed[current] = 1;
 
@@ -387,13 +383,8 @@ namespace BurstNav
 
         private static ushort TagMaskAt(NativeArray<ushort> linkTagMasks, int linkIndex)
         {
-            var count = linkTagMasks.Length;
-            if ((uint)linkIndex >= (uint)count)
-            {
-                return 0;
-            }
-
-            return linkTagMasks[linkIndex];
+            int count = linkTagMasks.Length;
+            return (uint) linkIndex >= (uint) count ? (ushort) 0 : linkTagMasks[linkIndex];
         }
 
         private static float Heuristic(float2 from, float2 to, float scale) =>
@@ -402,13 +393,13 @@ namespace BurstNav
         private static void ClearSearchState(ref BnPathScratchpad scratch)
         {
             var stamp = scratch.VisitStamp;
-            var counterIndex = stamp.Length - 1;
-            var next = stamp[counterIndex] + 1u;
-            var wrapping = next == 0u;
+            int counterIndex = stamp.Length - 1;
+            uint next = stamp[counterIndex] + 1u;
+            bool wrapping = next == 0u;
 
             if (wrapping)
             {
-                for (var polygon = 0; polygon < counterIndex; polygon++)
+                for (int polygon = 0; polygon < counterIndex; polygon++)
                 {
                     stamp[polygon] = 0;
                 }
@@ -431,10 +422,10 @@ namespace BurstNav
             var heapKeys = scratch.HeapKeys;
             var heapSlots = scratch.HeapSlots;
 
-            var top = heapPolygons[0];
-            var last = scratch.HeapCount - 1;
-            var movedPoly = heapPolygons[last];
-            var movedKey = heapKeys[last];
+            int top = heapPolygons[0];
+            int last = scratch.HeapCount - 1;
+            int movedPoly = heapPolygons[last];
+            float movedKey = heapKeys[last];
 
             heapPolygons[0] = movedPoly;
             heapKeys[0] = movedKey;
@@ -465,57 +456,57 @@ namespace BurstNav
             var heapKeys = scratch.HeapKeys;
             var heapSlots = scratch.HeapSlots;
             var visitStamp = scratch.VisitStamp;
-            var searchId = scratch.SearchId;
-            var heuristicScale = scratch.HeuristicScale;
+            uint searchId = scratch.SearchId;
+            float heuristicScale = scratch.HeuristicScale;
 
             var currentCenter = polygons[current].Center;
-            var currentCost = gScore[current];
-            var linkBase = linkOffsets[current];
-            var linkCount = linkCounts[current];
-            var heapCount = scratch.HeapCount;
+            float currentCost = gScore[current];
+            int linkBase = linkOffsets[current];
+            int linkCount = linkCounts[current];
+            int heapCount = scratch.HeapCount;
 
-            for (var index = 0; index < linkCount; index++)
+            for (int index = 0; index < linkCount; index++)
             {
-                var linkIndex = linkBase + index;
-                var link = links[linkIndex];
-                var next = link.Target;
+                int linkIndex = linkBase + index;
+                BnLinkData link = links[linkIndex];
+                int next = link.Target;
                 var nextCenter = polygons[next].Center;
 
-                var geometry = math.distance(currentCenter, nextCenter);
-                var authored = link.Cost;
-                var stepCost = math.select(geometry, authored, authored > 0f);
-                var candidate = currentCost + stepCost;
+                float geometry = math.distance(currentCenter, nextCenter);
+                float authored = link.Cost;
+                float stepCost = math.select(geometry, authored, authored > 0f);
+                float candidate = currentCost + stepCost;
 
-                var visited = visitStamp[next] == searchId;
-                var known = math.select(float.PositiveInfinity, gScore[next], visited);
-                var tagMask = TagMaskAt(linkTagMasks, linkIndex);
-                var traversable = filter.Allows(tagMask);
-                var reexpanded = visited & (closed[next] != 0);
-                var accept = traversable & (candidate < known) & !reexpanded;
+                bool visited = visitStamp[next] == searchId;
+                float known = math.select(float.PositiveInfinity, gScore[next], visited);
+                ushort tagMask = TagMaskAt(linkTagMasks, linkIndex);
+                bool traversable = filter.Allows(tagMask);
+                bool reexpanded = visited & (closed[next] != 0);
+                bool accept = traversable & (candidate < known) & !reexpanded;
 
-                var updated = math.select(known, candidate, accept);
+                float updated = math.select(known, candidate, accept);
                 gScore[next] = updated;
                 cameFrom[next] = math.select(cameFrom[next], current, accept);
                 visitStamp[next] = math.select(visitStamp[next], searchId, accept);
-                closed[next] = (byte)math.select((int)closed[next], 0, accept);
+                closed[next] = (byte) math.select((int) closed[next], 0, accept);
 
-                var key = math.mad(heuristicScale, math.distance(nextCenter, targetCenter), updated);
+                float key = math.mad(heuristicScale, math.distance(nextCenter, targetCenter), updated);
 
-                var slot = math.select(-1, heapSlots[next], visited);
-                var inHeap = slot >= 0;
-                var insertSlot = heapCount;
-                var push = accept & !inHeap;
-                var existingSlot = math.max(slot, 0);
+                int slot = math.select(-1, heapSlots[next], visited);
+                bool inHeap = slot >= 0;
+                int insertSlot = heapCount;
+                bool push = accept & !inHeap;
+                int existingSlot = math.max(slot, 0);
 
                 heapPolygons[insertSlot] = math.select(heapPolygons[insertSlot], next, push);
                 heapKeys[insertSlot] = math.select(heapKeys[insertSlot], key, push);
                 heapSlots[next] = math.select(slot, insertSlot, push);
                 heapCount += math.select(0, 1, push);
 
-                var update = accept & inHeap;
+                bool update = accept & inHeap;
                 heapKeys[existingSlot] = math.select(heapKeys[existingSlot], key, update);
 
-                var siftFrom = math.select(-1, math.select(existingSlot, insertSlot, push), accept);
+                int siftFrom = math.select(-1, math.select(existingSlot, insertSlot, push), accept);
                 SiftUp(ref scratch, siftFrom, heapCount);
             }
 
@@ -528,18 +519,18 @@ namespace BurstNav
             var heapKeys = scratch.HeapKeys;
             var heapSlots = scratch.HeapSlots;
 
-            var position = slot;
-            var running = (position > 0) & (position < count);
+            int position = slot;
+            bool running = (position > 0) & (position < count);
 
             while (running)
             {
-                var parent = (position - 1) >> 1;
-                var keyHere = heapKeys[position];
-                var keyParent = heapKeys[parent];
-                var swap = keyHere < keyParent;
+                int parent = (position - 1) >> 1;
+                float keyHere = heapKeys[position];
+                float keyParent = heapKeys[parent];
+                bool swap = keyHere < keyParent;
 
-                var polyHere = heapPolygons[position];
-                var polyParent = heapPolygons[parent];
+                int polyHere = heapPolygons[position];
+                int polyParent = heapPolygons[parent];
 
                 heapPolygons[position] = math.select(polyHere, polyParent, swap);
                 heapPolygons[parent] = math.select(polyParent, polyHere, swap);
@@ -561,33 +552,33 @@ namespace BurstNav
             var heapKeys = scratch.HeapKeys;
             var heapSlots = scratch.HeapSlots;
 
-            var position = slot;
-            var running = (position >= 0) & (position < count);
+            int position = slot;
+            bool running = (position >= 0) & (position < count);
 
             while (running)
             {
-                var left = position * 2 + 1;
-                var right = left + 1;
-                var last = count - 1;
-                var keyHere = heapKeys[position];
+                int left = position * 2 + 1;
+                int right = left + 1;
+                int last = count - 1;
+                float keyHere = heapKeys[position];
 
-                var leftValid = left <= last;
-                var rightValid = right <= last;
-                var leftKey = heapKeys[math.min(left, last)];
-                var rightKey = heapKeys[math.min(right, last)];
+                bool leftValid = left <= last;
+                bool rightValid = right <= last;
+                float leftKey = heapKeys[math.min(left, last)];
+                float rightKey = heapKeys[math.min(right, last)];
 
-                var takeLeft = leftValid & (leftKey < keyHere);
-                var bestKey = math.select(keyHere, leftKey, takeLeft);
-                var best = math.select(position, left, takeLeft);
+                bool takeLeft = leftValid & (leftKey < keyHere);
+                float bestKey = math.select(keyHere, leftKey, takeLeft);
+                int best = math.select(position, left, takeLeft);
 
-                var takeRight = rightValid & (rightKey < bestKey);
+                bool takeRight = rightValid & (rightKey < bestKey);
                 bestKey = math.select(bestKey, rightKey, takeRight);
                 best = math.select(best, right, takeRight);
 
-                var swap = best != position;
+                bool swap = best != position;
 
-                var polyHere = heapPolygons[position];
-                var polyBest = heapPolygons[best];
+                int polyHere = heapPolygons[position];
+                int polyBest = heapPolygons[best];
 
                 heapPolygons[position] = math.select(polyHere, polyBest, swap);
                 heapPolygons[best] = math.select(polyBest, polyHere, swap);
@@ -607,26 +598,24 @@ namespace BurstNav
         {
             var path = scratch.Path;
             var cameFrom = scratch.CameFrom;
-            var capacity = scratch.Capacity;
+            int capacity = scratch.Capacity;
 
-            var length = 0;
-            var polygon = targetPoly;
+            int length = 0;
+            int polygon = targetPoly;
 
             while ((polygon >= 0) & (length < capacity))
             {
                 path[length] = polygon;
                 length++;
-                var reachedStart = polygon == startPoly;
+                bool reachedStart = polygon == startPoly;
                 polygon = math.select(cameFrom[polygon], -1, reachedStart);
             }
 
-            var half = length >> 1;
-            for (var index = 0; index < half; index++)
+            int half = length >> 1;
+            for (int index = 0; index < half; index++)
             {
-                var mirrored = length - 1 - index;
-                var head = path[index];
-                path[index] = path[mirrored];
-                path[mirrored] = head;
+                int mirrored = length - 1 - index;
+                (path[index], path[mirrored]) = (path[mirrored], path[index]);
             }
 
             scratch.PathCount = length;

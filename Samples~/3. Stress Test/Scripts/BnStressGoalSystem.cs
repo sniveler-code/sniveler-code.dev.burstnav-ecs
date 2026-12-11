@@ -75,7 +75,6 @@ namespace BurstNav.Samples.StressTest
                 route.Goal = target;
                 route.RetryAt = Now + 0.3f + math.frac(route.Home.x * 0.37f) * 0.5f;
 
-                request.Start = state.Position;
                 request.Target = target;
                 request.StartPoly = -1;
                 request.TargetPoly = -1;

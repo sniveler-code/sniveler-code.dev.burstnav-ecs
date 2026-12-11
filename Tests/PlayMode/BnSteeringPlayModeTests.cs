@@ -1,9 +1,11 @@
 using BurstNav;
+using BurstNav.Core;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.Core;
 using Unity.Entities;
 using Unity.Mathematics;
+using Unity.Transforms;
 
 namespace BurstNav.Tests
 {
@@ -11,42 +13,44 @@ namespace BurstNav.Tests
     public class BnSteeringPlayModeTests
     {
         private const float DeltaTime = 0.5f;
+        private const float HeightY = 3.5f;
 
         [Test]
         public void System_RunsFunnelBypassIntegrateInOneUpdate()
         {
-            using var graph = BuildCorridorGraph(5);
-            using var world = CreateWorld(graph);
+            using var world = CreateWorld();
             var entityManager = world.EntityManager;
             var commandBuffers = world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            var steeringSystem = world.GetOrCreateSystemManaged<BnSteeringSystem>();
+            var storageSystem = world.GetOrCreateSystemManaged<Systems.BnPathStorageSystem>();
+            var steeringSystem = world.GetOrCreateSystemManaged<Systems.BnSteeringSystem>();
 
-            var agent = CreateAgent(entityManager, float3.zero, 2f, 0.2f, 5);
+            var agent = CreateAgent(entityManager, storageSystem, new float3(0f, HeightY, 0f), 2f, 0.2f, StraightPath(5));
 
             steeringSystem.Update();
             entityManager.CompleteAllTrackedJobs();
             commandBuffers.Update();
 
+            var transform = entityManager.GetComponentData<LocalTransform>(agent);
             var state = entityManager.GetComponentData<BnAgentSteering>(agent);
 
-            Assert.AreEqual(2f, state.DesiredVelocity.x, 1e-4f, "The funnel did not produce a desired velocity.");
+            Assert.AreEqual(2f, state.DesiredVelocity.x, 1e-4f, "the funnel did not produce a desired velocity.");
             Assert.AreEqual(0f, state.DesiredVelocity.y, 1e-4f);
-            Assert.AreEqual(0f, state.DesiredVelocity.z, 1e-6f, "Steering is planar: XY navigated, Z is height.");
-            Assert.AreEqual(2f, state.Velocity.x, 1e-4f, "The kinematic bypass did not copy desired velocity.");
-            Assert.AreEqual(1f, state.Position.x, 1e-4f, "Position must advance by velocity × delta time.");
-            Assert.AreEqual(0f, state.Position.z, 1e-6f);
+            Assert.AreEqual(2f, state.Velocity.x, 1e-4f, "the bypass stage must carry the desired velocity into integration.");
+            Assert.AreEqual(1f, transform.Position.x, 1e-4f, "position must advance by velocity × delta time.");
+            Assert.AreEqual(HeightY, transform.Position.y, 1e-6f, "navigation is planar: Y stays height.");
+            Assert.AreEqual(0f, transform.Position.z, 1e-6f);
         }
 
         [Test]
         public void System_KeepsSteppingAlongThePathAndStopsOnArrival()
         {
-            using var graph = BuildCorridorGraph(5);
-            using var world = CreateWorld(graph);
+            using var world = CreateWorld();
             var entityManager = world.EntityManager;
             var commandBuffers = world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            var steeringSystem = world.GetOrCreateSystemManaged<BnSteeringSystem>();
+            var storageSystem = world.GetOrCreateSystemManaged<Systems.BnPathStorageSystem>();
+            var steeringSystem = world.GetOrCreateSystemManaged<Systems.BnSteeringSystem>();
 
-            var agent = CreateAgent(entityManager, float3.zero, 2f, 0.2f, 5);
+            var agent = CreateAgent(entityManager, storageSystem, new float3(0f, HeightY, 0f), 2f, 0.2f, StraightPath(5));
 
             for (var frame = 1; frame <= 4; frame++)
             {
@@ -54,8 +58,10 @@ namespace BurstNav.Tests
                 entityManager.CompleteAllTrackedJobs();
                 commandBuffers.Update();
 
+                var transform = entityManager.GetComponentData<LocalTransform>(agent);
                 var state = entityManager.GetComponentData<BnAgentSteering>(agent);
-                Assert.AreEqual(frame, state.Position.x, 1e-4f, "Wrong distance after frame " + frame + ".");
+                Assert.AreEqual(frame, transform.Position.x, 1e-4f, "wrong distance after frame " + frame + ".");
+                Assert.AreEqual(HeightY, transform.Position.y, 1e-6f);
                 Assert.AreEqual(2f, state.Velocity.x, 1e-4f);
             }
 
@@ -63,23 +69,25 @@ namespace BurstNav.Tests
             entityManager.CompleteAllTrackedJobs();
             commandBuffers.Update();
 
+            var arrivedTransform = entityManager.GetComponentData<LocalTransform>(agent);
             var arrived = entityManager.GetComponentData<BnAgentSteering>(agent);
-            Assert.AreEqual(4f, arrived.Position.x, 1e-4f);
+            Assert.AreEqual(4f, arrivedTransform.Position.x, 1e-4f, "the agent must stop at the path end.");
+            Assert.AreEqual(HeightY, arrivedTransform.Position.y, 1e-6f);
             Assert.AreEqual(0f, math.length(arrived.DesiredVelocity), 1e-5f);
             Assert.AreEqual(0f, math.length(arrived.Velocity), 1e-5f);
-            Assert.IsTrue((arrived.Flags & BnAgentFlags.Arrived) != 0, "The funnel must flag arrival.");
+            Assert.IsTrue((arrived.Flags & BnAgentFlags.Arrived) != 0, "the funnel must flag arrival.");
         }
 
         [Test]
         public void System_DeactivatesIdleAgentsThroughDeferredPlayback()
         {
-            using var graph = BuildCorridorGraph(5);
-            using var world = CreateWorld(graph);
+            using var world = CreateWorld();
             var entityManager = world.EntityManager;
             var commandBuffers = world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            var steeringSystem = world.GetOrCreateSystemManaged<BnSteeringSystem>();
+            var storageSystem = world.GetOrCreateSystemManaged<Systems.BnPathStorageSystem>();
+            var steeringSystem = world.GetOrCreateSystemManaged<Systems.BnSteeringSystem>();
 
-            var agent = CreateAgent(entityManager, float3.zero, 2f, 0.2f, 0);
+            var agent = CreateAgent(entityManager, storageSystem, new float3(0f, HeightY, 0f), 2f, 0.2f, StraightPath(0));
             Assert.IsTrue(entityManager.IsComponentEnabled<BnAgentSteeringActive>(agent));
 
             steeringSystem.Update();
@@ -87,35 +95,36 @@ namespace BurstNav.Tests
 
             Assert.IsTrue(
                 entityManager.IsComponentEnabled<BnAgentSteeringActive>(agent),
-                "Enableable-component flips must be deferred: the job may not mutate chunk state.");
+                "enableable-component flips must be deferred: the job may not mutate chunk state.");
 
             commandBuffers.Update();
             Assert.IsFalse(
                 entityManager.IsComponentEnabled<BnAgentSteeringActive>(agent),
-                "An agent without a followable path must leave the steering chain.");
+                "an agent without a followable path must leave the steering chain.");
 
+            var transform = entityManager.GetComponentData<LocalTransform>(agent);
             var idle = entityManager.GetComponentData<BnAgentSteering>(agent);
-            Assert.AreEqual(float3.zero, idle.Position, "An idle agent must not move.");
+            Assert.AreEqual(new float3(0f, HeightY, 0f), transform.Position, "an idle agent must not move.");
             Assert.AreEqual(0f, math.length(idle.Velocity), 1e-6f);
         }
 
         [Test]
         public void System_ReactivatesAnAgentWhenAPathIsAssigned()
         {
-            using var graph = BuildCorridorGraph(5);
-            using var world = CreateWorld(graph);
+            using var world = CreateWorld();
             var entityManager = world.EntityManager;
             var commandBuffers = world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            var steeringSystem = world.GetOrCreateSystemManaged<BnSteeringSystem>();
+            var storageSystem = world.GetOrCreateSystemManaged<Systems.BnPathStorageSystem>();
+            var steeringSystem = world.GetOrCreateSystemManaged<Systems.BnSteeringSystem>();
 
-            var agent = CreateAgent(entityManager, float3.zero, 2f, 0.2f, 0);
+            var agent = CreateAgent(entityManager, storageSystem, new float3(0f, HeightY, 0f), 2f, 0.2f, StraightPath(0));
 
             steeringSystem.Update();
             entityManager.CompleteAllTrackedJobs();
             commandBuffers.Update();
             Assert.IsFalse(entityManager.IsComponentEnabled<BnAgentSteeringActive>(agent));
 
-            WritePath(entityManager, agent, 5);
+            WritePath(entityManager, storageSystem, agent, StraightPath(5));
 
             steeringSystem.Update();
             entityManager.CompleteAllTrackedJobs();
@@ -123,124 +132,123 @@ namespace BurstNav.Tests
 
             Assert.IsTrue(
                 entityManager.IsComponentEnabled<BnAgentSteeringActive>(agent),
-                "A followable path must bring the agent back into the steering chain.");
+                "a followable path must bring the agent back into the steering chain.");
 
+            var reactivatedTransform = entityManager.GetComponentData<LocalTransform>(agent);
             var reactivated = entityManager.GetComponentData<BnAgentSteering>(agent);
-            Assert.AreEqual(2f, reactivated.DesiredVelocity.x, 1e-4f, "The funnel must already steer the agent.");
-            Assert.AreEqual(0f, reactivated.Position.x, 1e-5f, "Reactivation lands in the next frame's stages.");
+            Assert.AreEqual(2f, reactivated.DesiredVelocity.x, 1e-4f, "the funnel must already steer the agent.");
+            Assert.AreEqual(0f, reactivatedTransform.Position.x, 1e-5f, "reactivation lands in the next frame's stages.");
 
             steeringSystem.Update();
             entityManager.CompleteAllTrackedJobs();
             commandBuffers.Update();
 
+            var movingTransform = entityManager.GetComponentData<LocalTransform>(agent);
             var moving = entityManager.GetComponentData<BnAgentSteering>(agent);
             Assert.AreEqual(2f, moving.Velocity.x, 1e-4f);
-            Assert.AreEqual(1f, moving.Position.x, 1e-4f);
+            Assert.AreEqual(1f, movingTransform.Position.x, 1e-4f);
         }
 
-
         [Test]
-        public void System_DoesNothingWithoutANavigationGraph()
+        public void System_SeparatesOverlappingAgentsViaSpatialHash()
         {
-            using var world = new World("BnSteeringNoGraph");
+            using var world = CreateWorld();
             var entityManager = world.EntityManager;
             var commandBuffers = world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            var steeringSystem = world.GetOrCreateSystemManaged<BnSteeringSystem>();
+            var storageSystem = world.GetOrCreateSystemManaged<Systems.BnPathStorageSystem>();
+            var steeringSystem = world.GetOrCreateSystemManaged<Systems.BnSteeringSystem>();
 
-            var agent = CreateAgent(entityManager, float3.zero, 2f, 0.2f, 5);
+            var radius = 0.3f;
+            var startA = new float3(0f, HeightY, 0f);
+            var startB = new float3(0.1f, HeightY, 0f);
+            var agentA = CreateAgent(entityManager, storageSystem, startA, 2f, radius, StraightPath(5));
+            var agentB = CreateAgent(entityManager, storageSystem, startB, 2f, radius, StraightPath(5));
 
-            Assert.DoesNotThrow(() => steeringSystem.Update());
-            entityManager.CompleteAllTrackedJobs();
-            commandBuffers.Update();
+            var initialDistance = math.distance(startA.xz, startB.xz);
+            Assert.Less(initialDistance, 2f * radius, "the test setup must start with overlapping agents.");
 
-            var state = entityManager.GetComponentData<BnAgentSteering>(agent);
-            Assert.AreEqual(float3.zero, state.Position, "Without topology the steering loop must not run.");
-            Assert.AreEqual(0f, math.length(state.Velocity), 1e-6f);
-            Assert.IsTrue(
-                entityManager.IsComponentEnabled<BnAgentSteeringActive>(agent),
-                "A missing graph must not disable the agent.");
+            for (var frame = 0; frame < 2; frame++)
+            {
+                steeringSystem.Update();
+                entityManager.CompleteAllTrackedJobs();
+                commandBuffers.Update();
+            }
+
+            var transformA = entityManager.GetComponentData<LocalTransform>(agentA);
+            var transformB = entityManager.GetComponentData<LocalTransform>(agentB);
+            var distance = math.distance(transformA.Position.xz, transformB.Position.xz);
+
+            Assert.Greater(distance, initialDistance, "overlapping agents must be pushed apart.");
+            Assert.GreaterOrEqual(distance, 2f * radius, "separation must clear the 2 * Radius overlap band.");
         }
 
         [Test]
         public void System_WithoutAgents_DoesNotThrow()
         {
-            using var graph = BuildCorridorGraph(5);
-            using var world = CreateWorld(graph);
-            var steeringSystem = world.GetOrCreateSystemManaged<BnSteeringSystem>();
+            using var world = CreateWorld();
+            world.GetOrCreateSystemManaged<Systems.BnPathStorageSystem>();
+            var steeringSystem = world.GetOrCreateSystemManaged<Systems.BnSteeringSystem>();
 
             Assert.DoesNotThrow(() => steeringSystem.Update());
             world.EntityManager.CompleteAllTrackedJobs();
         }
 
-        private static World CreateWorld(BlobAssetReference<BnMeshGraphBlob> graph)
+        private static World CreateWorld()
         {
             var world = new World("BnSteeringPlayMode");
             world.SetTime(new TimeData(DeltaTime, DeltaTime));
-
-            var graphEntity = world.EntityManager.CreateEntity(typeof(BnBlobMeshGraph));
-            world.EntityManager.SetComponentData(graphEntity, new BnBlobMeshGraph { Value = graph });
             return world;
         }
 
         private static Entity CreateAgent(
             EntityManager entityManager,
+            Systems.BnPathStorageSystem storageSystem,
             float3 position,
             float maxSpeed,
             float radius,
-            int waypointCount)
+            NativeArray<float2> waypoints)
         {
             var entity = entityManager.CreateEntity(BnAgentComponents.CreateAgentArchetype(entityManager));
-            entityManager.SetComponentData(entity, BnAgentSteering.Idle(position, maxSpeed, radius));
-            WritePath(entityManager, entity, waypointCount);
+            entityManager.SetComponentData(entity, LocalTransform.FromPosition(position));
+            entityManager.SetSharedComponentManaged(entity, BnAgentSettings.Create(maxSpeed, radius));
+            entityManager.SetComponentData(entity, BnAgentSteering.Idle());
+            if (waypoints.Length > 0)
+            {
+                WritePath(entityManager, storageSystem, entity, waypoints);
+            }
+            else
+            {
+                entityManager.SetComponentData(entity, BnAgentPath.Empty);
+            }
+
             return entity;
         }
 
-        private static void WritePath(EntityManager entityManager, Entity agent, int waypointCount)
+        private static void WritePath(
+            EntityManager entityManager,
+            Systems.BnPathStorageSystem storageSystem,
+            Entity entity,
+            NativeArray<float2> waypoints)
         {
-            var waypoints = entityManager.GetBuffer<BnPathWaypoint>(agent);
-            waypoints.Clear();
-
-            for (var index = 0; index < waypointCount; index++)
+            Assert.IsTrue(storageSystem.TryWritePathImmediate(waypoints, out var startIndex));
+            entityManager.SetComponentData(entity, new BnAgentPath
             {
-                var link = index < waypointCount - 1 ? index : -1;
-                waypoints.Add(BnPathWaypoint.Create(new float3(index, 0f, 0f), float3.zero, index, link));
-            }
-
-            entityManager.SetComponentData(agent, new BnAgentPath
-            {
+                PathStartIndex = startIndex,
+                WaypointCount = waypoints.Length,
                 PathIndex = 0,
-                WaypointCount = waypointCount,
-                Status = waypointCount > 0 ? BnPathStatus.Ready : BnPathStatus.None,
+                Status = BnPathStatus.Ready,
             });
         }
 
-        private static BlobAssetReference<BnMeshGraphBlob> BuildCorridorGraph(int waypointCount)
+        private static NativeArray<float2> StraightPath(int waypointCount)
         {
-            var linkCount = math.max(waypointCount - 1, 0);
-            var builder = new BlobBuilder(Allocator.Temp);
-            try
+            var waypoints = new NativeArray<float2>(waypointCount, Allocator.Temp);
+            for (var index = 0; index < waypointCount; index++)
             {
-                ref var root = ref builder.ConstructRoot<BnMeshGraphBlob>();
-                var links = builder.Allocate(ref root.Links, linkCount);
-
-                for (var index = 0; index < linkCount; index++)
-                {
-                    var center = new float2(index + 0.5f, 0f);
-                    links[index] = new BnLinkData
-                    {
-                        PortalLeft = center + new float2(0f, 1f),
-                        PortalRight = center - new float2(0f, 1f),
-                        Target = index + 1,
-                        Cost = 1f,
-                    };
-                }
-
-                return builder.CreateBlobAssetReference<BnMeshGraphBlob>(Allocator.Persistent);
+                waypoints[index] = new float2(index, 0f);
             }
-            finally
-            {
-                builder.Dispose();
-            }
+
+            return waypoints;
         }
     }
 }

@@ -5,12 +5,12 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using BurstNav;
+using BurstNav.Core;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Entities;
 using Unity.Mathematics;
-using UnityEngine;
 
 namespace BurstNav.Tests
 {
@@ -20,7 +20,6 @@ namespace BurstNav.Tests
         {
             typeof(BnAgentSteering),
             typeof(BnAgentPath),
-            typeof(BnPathWaypoint),
             typeof(BnAgentPathRequest),
             typeof(BnAgentSteeringActive),
             typeof(BnAgentPathRequestPending),
@@ -28,28 +27,27 @@ namespace BurstNav.Tests
 
         private static readonly (Type Type, int Size)[] ExpectedSizes =
         {
-            (typeof(BnAgentSteering), 60),
-            (typeof(BnAgentPath), 12),
-            (typeof(BnPathWaypoint), 32),
-            (typeof(BnAgentPathRequest), 40),
+            (typeof(BnAgentSteering), 48),
+            (typeof(BnAgentPath), 16),
+            (typeof(BnAgentPathRequest), 28),
+            (typeof(BnAgentSettings), 16),
         };
 
         [Test]
         public void Components_MatchTheFreeContractFieldSets()
         {
             AssertFields<BnAgentSteering>(
-                "Position",
                 "Velocity",
                 "DesiredVelocity",
-                "MaxSpeed",
-                "Radius",
+                "CachedCorner",
                 "PathProgress",
                 "PathLength",
                 "WaypointIndex",
+                "CachedPathIndex",
+                "CachedWaypointCount",
                 "Flags");
-            AssertFields<BnAgentPath>("PathIndex", "WaypointCount", "Status");
-            AssertFields<BnPathWaypoint>("Position", "ExitPoint", "PolyIndex", "LinkIndex");
-            AssertFields<BnAgentPathRequest>("Start", "Target", "RequestId", "StartPoly", "TargetPoly", "Status");
+            AssertFields<BnAgentPath>("PathStartIndex", "WaypointCount", "PathIndex", "Status");
+            AssertFields<BnAgentPathRequest>("Target", "RequestId", "StartPoly", "TargetPoly", "Status");
             AssertFields<BnAgentSteeringActive>();
             AssertFields<BnAgentPathRequestPending>();
         }
@@ -68,7 +66,6 @@ namespace BurstNav.Tests
         {
             Assert.IsTrue(UnsafeUtility.IsBlittable<BnAgentSteering>());
             Assert.IsTrue(UnsafeUtility.IsBlittable<BnAgentPath>());
-            Assert.IsTrue(UnsafeUtility.IsBlittable<BnPathWaypoint>());
             Assert.IsTrue(UnsafeUtility.IsBlittable<BnAgentPathRequest>());
             Assert.IsTrue(UnsafeUtility.IsBlittable<BnAgentSteeringActive>());
             Assert.IsTrue(UnsafeUtility.IsBlittable<BnAgentPathRequestPending>());
@@ -125,10 +122,7 @@ namespace BurstNav.Tests
             {
                 Assert.IsTrue(type.IsValueType, type.Name + " must be a struct");
                 Assert.IsTrue(type.IsLayoutSequential, type.Name + " must be sequentially laid out");
-                var isComponent = type == typeof(BnPathWaypoint)
-                    ? typeof(IBufferElementData).IsAssignableFrom(type)
-                    : typeof(IComponentData).IsAssignableFrom(type);
-                Assert.IsTrue(isComponent, type.Name + " must be an ECS component type");
+                Assert.IsTrue(typeof(IComponentData).IsAssignableFrom(type), type.Name + " must be an ECS component type");
             }
         }
 
@@ -151,9 +145,9 @@ namespace BurstNav.Tests
         public void Steering_MatchesPublicContract()
         {
             var steering = typeof(BnAgentSteering);
-            Assert.AreEqual(typeof(float3), steering.GetField("Position").FieldType);
-            Assert.AreEqual(typeof(float3), steering.GetField("Velocity").FieldType);
-            Assert.AreEqual(typeof(float3), steering.GetField("DesiredVelocity").FieldType);
+            Assert.AreEqual(typeof(float2), steering.GetField("Velocity").FieldType);
+            Assert.AreEqual(typeof(float2), steering.GetField("DesiredVelocity").FieldType);
+            Assert.AreEqual(typeof(float2), steering.GetField("CachedCorner").FieldType);
 
             foreach (var progress in new[] { "PathProgress", "PathLength" })
             {
@@ -166,7 +160,7 @@ namespace BurstNav.Tests
         [Test]
         public void Steering_NormalisedProgress_IsBranchFreeAndClamped()
         {
-            var steering = BnAgentSteering.Idle(float3.zero, 4f, 0.5f);
+            var steering = BnAgentSteering.Idle();
             Assert.AreEqual(0f, steering.NormalizedProgress, 1e-6f, "no path => zero progress");
 
             steering.PathLength = 10f;
@@ -181,26 +175,18 @@ namespace BurstNav.Tests
         public void PathComponent_UsesStableIntegerIndex()
         {
             Assert.AreEqual(typeof(int), typeof(BnAgentPath).GetField("PathIndex").FieldType);
+            Assert.AreEqual(typeof(int), typeof(BnAgentPath).GetField("PathStartIndex").FieldType);
 
-            var path = new BnAgentPath { PathIndex = 7, WaypointCount = 3, Status = BnPathStatus.Ready };
+            var path = new BnAgentPath { PathStartIndex = 5, PathIndex = 7, WaypointCount = 3, Status = BnPathStatus.Ready };
             Assert.AreEqual(7, path.PathIndex);
             Assert.IsTrue(path.IsFollowable);
 
             path.Status = BnPathStatus.Failed;
             Assert.IsFalse(path.IsFollowable);
-        }
 
-        [Test]
-        public void PathWaypoint_IsBufferElementWithInlineCapacity()
-        {
-            Assert.IsTrue(typeof(IBufferElementData).IsAssignableFrom(typeof(BnPathWaypoint)));
-
-            var attribute = typeof(BnPathWaypoint)
-                .GetCustomAttributes(typeof(InternalBufferCapacityAttribute), false)
-                .Cast<InternalBufferCapacityAttribute>()
-                .Single();
-            Assert.AreEqual(BnAgentComponents.DefaultPathCapacity, attribute.Capacity);
-            Assert.Greater(attribute.Capacity, 0);
+            path = BnAgentPath.Empty;
+            Assert.AreEqual(-1, path.PathStartIndex);
+            Assert.IsFalse(path.IsFollowable);
         }
 
         [Test]
@@ -209,7 +195,7 @@ namespace BurstNav.Tests
             Assert.IsTrue(typeof(IEnableableComponent).IsAssignableFrom(typeof(BnAgentSteeringActive)));
             Assert.IsTrue(typeof(IEnableableComponent).IsAssignableFrom(typeof(BnAgentPathRequestPending)));
 
-            foreach (var dataType in new[] { typeof(BnAgentSteering), typeof(BnAgentPath), typeof(BnAgentPathRequest), typeof(BnPathWaypoint) })
+            foreach (var dataType in new[] { typeof(BnAgentSteering), typeof(BnAgentPath), typeof(BnAgentPathRequest) })
             {
                 Assert.IsFalse(typeof(IEnableableComponent).IsAssignableFrom(dataType), dataType.Name + " must not be enableable");
             }
@@ -315,54 +301,10 @@ namespace BurstNav.Tests
         }
 
         [Test]
-        public void PathBuffer_StoresPolySequenceAndWaypoints()
+        public void PathRequest_CarriesTargetAndRequestId()
         {
-            using (var world = new World("BnAgentComponentsTests"))
-            {
-                var entityManager = world.EntityManager;
-                var entity = entityManager.CreateEntity(BnAgentComponents.CreateAgentArchetype(entityManager));
-                try
-                {
-                    entityManager.SetComponentData(entity, new BnAgentPath
-                    {
-                        PathIndex = 42,
-                        WaypointCount = 3,
-                        Status = BnPathStatus.Ready,
-                    });
+            var request = BnAgentPathRequest.Create(new float3(9f, 0f, 7f), 5u);
 
-                    var buffer = entityManager.GetBuffer<BnPathWaypoint>(entity);
-                    buffer.Add(BnPathWaypoint.Create(new float3(0f, 0f, 0f), new float3(1f, 0f, 0f), 10, 2));
-                    buffer.Add(BnPathWaypoint.Create(new float3(2f, 0f, 0f), new float3(3f, 0f, 0f), 11, 3));
-                    buffer.Add(BnPathWaypoint.Create(new float3(4f, 0f, 0f), new float3(4f, 0f, 0f), 12, -1));
-
-                    var path = entityManager.GetComponentData<BnAgentPath>(entity);
-                    Assert.AreEqual(42, path.PathIndex, "path index must stay stable across buffer writes");
-                    Assert.AreEqual(3, path.WaypointCount);
-                    Assert.AreEqual(10, buffer[0].PolyIndex);
-                    Assert.AreEqual(11, buffer[1].PolyIndex);
-                    Assert.AreEqual(12, buffer[2].PolyIndex);
-                    Assert.AreEqual(3, buffer[1].LinkIndex);
-                    Assert.AreEqual(-1, buffer[2].LinkIndex);
-
-                    entityManager.SetComponentEnabled<BnAgentPathRequestPending>(entity, false);
-                    Assert.AreEqual(42, entityManager.GetComponentData<BnAgentPath>(entity).PathIndex);
-                }
-                finally
-                {
-                    if (entityManager.Exists(entity))
-                    {
-                        entityManager.DestroyEntity(entity);
-                    }
-                }
-            }
-        }
-
-        [Test]
-        public void PathRequest_CarriesStartAndTarget()
-        {
-            var request = BnAgentPathRequest.Create(new float3(1f, 0f, 2f), new float3(9f, 0f, 7f), 5u);
-
-            Assert.AreEqual(new float3(1f, 0f, 2f), request.Start);
             Assert.AreEqual(new float3(9f, 0f, 7f), request.Target);
             Assert.AreEqual(5u, request.RequestId);
             Assert.AreEqual(-1, request.StartPoly);

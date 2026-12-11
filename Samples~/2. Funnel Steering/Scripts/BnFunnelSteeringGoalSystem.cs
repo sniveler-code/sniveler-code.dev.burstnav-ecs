@@ -60,7 +60,6 @@ namespace BurstNav.Samples.FunnelSteering
                 route.Home = route.Goal;
                 route.Goal = target;
 
-                request.Start = state.Position;
                 request.Target = target;
                 request.StartPoly = -1;
                 request.TargetPoly = -1;

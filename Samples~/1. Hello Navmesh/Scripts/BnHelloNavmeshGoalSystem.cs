@@ -4,6 +4,7 @@ using Unity.Collections;
 using Unity.Entities;
 using Unity.Jobs;
 using Unity.Mathematics;
+using Unity.Transforms;
 
 namespace BurstNav.Samples.HelloNavmesh
 {
@@ -11,6 +12,10 @@ namespace BurstNav.Samples.HelloNavmesh
     public struct BnHelloNavmeshGoalJob : IJobChunk
     {
         public ComponentTypeHandle<BnAgentSteering> SteeringHandle;
+
+        [ReadOnly] public ComponentTypeHandle<LocalTransform> TransformHandle;
+
+        [ReadOnly] public SharedComponentTypeHandle<BnAgentSettings> SettingsHandle;
 
         [ReadOnly] public ComponentTypeHandle<BnAgentPath> PathHandle;
 
@@ -32,9 +37,11 @@ namespace BurstNav.Samples.HelloNavmesh
             in v128 chunkEnabledMask)
         {
             var states = chunk.GetNativeArray(ref SteeringHandle);
+            var transforms = chunk.GetNativeArray(ref TransformHandle);
             var paths = chunk.GetNativeArray(ref PathHandle);
             var requests = chunk.GetNativeArray(ref RequestHandle);
             var entities = chunk.GetNativeArray(EntityHandle);
+            var settings = chunk.GetSharedComponent(SettingsHandle);
             var sortKeyBase = unfilteredChunkIndex * chunk.Capacity;
 
             var enumerator = new ChunkEntityEnumerator(useEnabledMask, chunkEnabledMask, chunk.Count);
@@ -57,11 +64,10 @@ namespace BurstNav.Samples.HelloNavmesh
                     continue;
                 }
 
-                var arrival = math.max(state.Radius, BnFunnel.DefaultArrivalRadius) + 0.25f;
-                var atFar = math.distancesq(state.Position, Far) <= arrival * arrival;
+                var arrival = math.max(settings.Radius, BnFunnel.DefaultArrivalRadius) + 0.25f;
+                var atFar = math.distancesq(transforms[index].Position.xz, Far.xz) <= arrival * arrival;
                 var target = math.select(Far, Near, atFar);
 
-                request.Start = state.Position;
                 request.Target = target;
                 request.StartPoly = -1;
                 request.TargetPoly = -1;
@@ -104,6 +110,8 @@ namespace BurstNav.Samples.HelloNavmesh
                 ComponentType.ReadWrite<BnAgentSteering>(),
                 ComponentType.ReadWrite<BnAgentPath>(),
                 ComponentType.ReadWrite<BnAgentPathRequest>(),
+                ComponentType.ReadOnly<LocalTransform>(),
+                ComponentType.ReadOnly<BnAgentSettings>(),
                 ComponentType.ReadOnly<BnHelloNavmeshAgent>());
 
             _graphs = GetEntityQuery(ComponentType.ReadOnly<BnBlobMeshGraph>());
@@ -124,6 +132,8 @@ namespace BurstNav.Samples.HelloNavmesh
             var handle = new BnHelloNavmeshGoalJob
             {
                 SteeringHandle = GetComponentTypeHandle<BnAgentSteering>(false),
+                TransformHandle = GetComponentTypeHandle<LocalTransform>(true),
+                SettingsHandle = GetSharedComponentTypeHandle<BnAgentSettings>(),
                 PathHandle = GetComponentTypeHandle<BnAgentPath>(true),
                 RequestHandle = GetComponentTypeHandle<BnAgentPathRequest>(true),
                 EntityHandle = GetEntityTypeHandle(),
@@ -161,8 +171,8 @@ namespace BurstNav.Samples.HelloNavmesh
                 max = math.max(max, center);
             }
 
-            _near = new float3(min.x, min.y, 0f);
-            _far = new float3(max.x, max.y, 0f);
+            _near = new float3(min.x, 0f, min.y);
+            _far = new float3(max.x, 0f, max.y);
             _configured = true;
             return true;
         }

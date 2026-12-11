@@ -1,6 +1,7 @@
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
+using Unity.Transforms;
 using UnityEngine;
 
 namespace BurstNav.Samples.FunnelSteering
@@ -70,14 +71,11 @@ namespace BurstNav.Samples.FunnelSteering
 
                 var agent = entityManager.CreateEntity(archetype);
                 entityManager.AddComponent<BnFunnelRoute>(agent);
-                entityManager.SetComponentData(agent, BnAgentSteering.Idle(position, Agent.MaxSpeed, Agent.Radius));
-                entityManager.SetComponentData(agent, new BnAgentPath
-                {
-                    PathIndex = 0,
-                    WaypointCount = 0,
-                    Status = BnPathStatus.None,
-                });
-                entityManager.SetComponentData(agent, BnAgentPathRequest.Create(position, goal, 1));
+                entityManager.SetComponentData(agent, LocalTransform.FromPosition(position));
+                entityManager.SetSharedComponent(agent, BnAgentSettings.Create(Agent.MaxSpeed, Agent.Radius, Agent.Acceleration, Agent.RotationSpeed));
+                entityManager.SetComponentData(agent, BnAgentSteering.Idle());
+                entityManager.SetComponentData(agent, BnAgentPath.Empty);
+                entityManager.SetComponentData(agent, BnAgentPathRequest.Create(goal, 1));
                 entityManager.SetComponentData(agent, new BnFunnelRoute { Home = position, Goal = goal });
                 entityManager.SetComponentEnabled<BnAgentSteeringActive>(agent, Agent.StartActive);
                 entityManager.SetComponentEnabled<BnAgentPathRequestPending>(agent, true);
@@ -91,7 +89,8 @@ namespace BurstNav.Samples.FunnelSteering
         private static float3 SnapToCell(float2 point, float2 origin, float cellSize, float2 cells)
         {
             var cell = math.clamp(math.floor((point - origin) / cellSize), float2.zero, cells - 1f);
-            return new float3(origin + (cell + 0.5f) * cellSize, 0f);
+            var p = origin + (cell + 0.5f) * cellSize;
+            return new float3(p.x, 0f, p.y);
         }
 
         private void OnDestroy()

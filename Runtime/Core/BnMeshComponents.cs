@@ -2,17 +2,14 @@ using System.Runtime.InteropServices;
 using Unity.Entities;
 using Unity.Mathematics;
 
-namespace BurstNav
+namespace BurstNav.Core
 {
     [StructLayout(LayoutKind.Sequential)]
     public struct BnLinkData
     {
         public float2 PortalLeft;
-
         public float2 PortalRight;
-
         public int Target;
-
         public float Cost;
     }
 
@@ -20,13 +17,9 @@ namespace BurstNav
     public struct BnPolygon
     {
         public float2 Center;
-
         public int VertexOffset;
-
         public int VertexCount;
-
         public int NeighborOffset;
-
         public int NeighborCount;
     }
 
@@ -34,27 +27,16 @@ namespace BurstNav
     public struct BnMeshGraphBlob
     {
         public BlobArray<float2> Vertices;
-
         public BlobArray<BnPolygon> Polygons;
-
         public BlobArray<int> NeighborPolygons;
-
         public BlobArray<BnLinkData> Links;
-
         public BlobArray<int> PolyLinkOffsets;
-
         public BlobArray<int> PolyLinkCounts;
-
         public int PolygonCount => Polygons.Length;
-
         public int LinkCount => Links.Length;
-
         public int VertexCount => Vertices.Length;
-
         public float2 GetPolygonCenter(int polygon) => Polygons[polygon].Center;
-
         public int GetPolyLinkOffset(int polygon) => PolyLinkOffsets[polygon];
-
         public int GetPolyLinkCount(int polygon) => PolyLinkCounts[polygon];
 
         public BnLinkData GetPolyLink(int polygon, int index) =>
